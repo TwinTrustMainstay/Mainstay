@@ -7,7 +7,7 @@ use marketplace::{
 use soroban_sdk::{
     contract, contractimpl, contracttype,
     testutils::{Address as _, Ledger},
-    symbol_short, Address, Env, Option, Symbol,
+    symbol_short, Address, Env, Symbol,
 };
 
 #[contracttype]
