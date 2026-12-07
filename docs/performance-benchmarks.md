@@ -1,28 +1,33 @@
 # Performance Benchmarks
 
-> **Last updated:** 2026-07-28 · **Doc version:** 0.1.0
+> **Last updated:** 2026-12-02 · **Doc version:** 0.2.0
 
-This document records performance baselines for collateral scoring, batch asset registration, and search queries. Benchmarks are implemented using [Criterion.rs](https://github.com/bheisler/criterion.rs) in the `benches/` directory.
+This document records performance baselines for collateral scoring, batch asset registration, search queries, bridge attestations, marketplace auction finalization, and insurance claim settlement. Benchmarks are implemented using [Criterion.rs](https://github.com/bheisler/criterion.rs) in the `benches/` directory.
 
 For operator guidance on limits, batching, pagination, and before/after measurement, see the [performance tuning guide](performance-tuning-guide.md).
 
 ## Running Benchmarks
 
+Run the complete benchmark suite:
+
 ```bash
 cargo bench --manifest-path benches/Cargo.toml
 ```
 
-Individual benchmarks:
+Run an individual benchmark:
 
 ```bash
 cargo bench --manifest-path benches/Cargo.toml --bench collateral_bench
 cargo bench --manifest-path benches/Cargo.toml --bench batch_registration_bench
 cargo bench --manifest-path benches/Cargo.toml --bench search_bench
+cargo bench --manifest-path benches/Cargo.toml --bench bridge_bench
+cargo bench --manifest-path benches/Cargo.toml --bench marketplace_bench
+cargo bench --manifest-path benches/Cargo.toml --bench insurance_bench
 ```
 
 ## Baseline Results
 
-*Results below are placeholder values. Replace with actual benchmark output after first run.*
+*Median values are intentionally marked pending until the suite is run on a documented machine. Do not treat setup-inclusive wall-clock timings or estimates as measured contract performance. Criterion's generated reports under `target/criterion/` are the source for the median values.*
 
 ### 1. `get_collateral_score` — History Size Scaling
 
@@ -55,12 +60,44 @@ cargo bench --manifest-path benches/Cargo.toml --bench search_bench
 
 **Observation:** Filtered queries benefit from type/owner indexes. Unfiltered full scans are capped at 100 results by `SearchPage`, preventing unbounded return data.
 
+### 4. Bridge — `attest_release` Threshold Completion
+
+| Scenario | Median Time | Notes |
+|---|---|---|
+| Second attestation, 2-of-2 relayer threshold | *pending* | Includes pending-release load, approval update, confirmation check, outflow accounting, and token payout; fixture setup is excluded from the timed iteration |
+
+Benchmark: `bridge_bench`.
+
+### 5. Marketplace — `finalize_auction`
+
+| Scenario | Median Time | Notes |
+|---|---|---|
+| Open auction with 100 bids | *pending* | Maximum bid set; filters eligible engineers and selects the lowest-price winner; fixture setup is excluded from the timed iteration |
+
+Benchmark: `marketplace_bench`.
+
+### 6. Insurance — `settle_claim`
+
+| Scenario | Median Time | Notes |
+|---|---|---|
+| Approved claim with full payout | *pending* | Includes reservation release, policy/statistics updates, claim persistence, and token transfer; fixture setup is excluded from the timed iteration |
+
+Benchmark: `insurance_bench`.
+
+## Measurement Environment
+
+| Field | Value |
+|---|---|
+| Host CPU | *record when benchmarks are run* |
+| Operating system | *record when benchmarks are run* |
+| Rust toolchain | *record when benchmarks are run* |
+| Soroban SDK | 22.0.0 |
+| Criterion | 0.5 |
+
 ## Optimization Opportunities
 
 1. **Score caching**: Store pre-computed collateral score and only recompute on-demand with incremental decay. Currently every `get_collateral_score` scans the full maintenance history.
-
 2. **Batch write amortization**: Group TTL extensions into a single batch write where the SDK supports it, rather than extending each key individually.
-
 3. **Search result caching**: Index maintenance timestamps to avoid linear scans in `search_assets` with `SortOrder::ByMaintenanceDate`.
 
 ## Regressions

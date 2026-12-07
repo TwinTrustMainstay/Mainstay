@@ -19,11 +19,29 @@ name = "search_bench"
 harness = false
 path = "search_bench.rs"
 
+[[bench]]
+name = "bridge_bench"
+harness = false
+path = "bridge_bench.rs"
+
+[[bench]]
+name = "marketplace_bench"
+harness = false
+path = "marketplace_bench.rs"
+
+[[bench]]
+name = "insurance_bench"
+harness = false
+path = "insurance_bench.rs"
+
 [dependencies]
 soroban-sdk = { version = "22.0.0", features = ["testutils"] }
 asset-registry = { path = "../contracts/asset-registry" }
 engineer-registry = { path = "../contracts/engineer-registry" }
 lifecycle = { path = "../contracts/lifecycle" }
+bridge = { path = "../contracts/bridge" }
+marketplace = { path = "../contracts/marketplace" }
+insurance-pool = { path = "../contracts/insurance-pool" }
 
 [dev-dependencies]
 criterion = "0.5"
