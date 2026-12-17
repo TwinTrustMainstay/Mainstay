@@ -2,6 +2,7 @@
 
 use crate::{DataKey, IncidentManagement, IncidentManagementClient, Severity, Status};
 use soroban_sdk::testutils::storage::{Instance as _, Persistent as _};
+use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{
     symbol_short, testutils::Address as _, testutils::Events, testutils::Ledger, vec, Address, Env,
     IntoVal, String, TryFromVal,
@@ -316,4 +317,41 @@ fn incident_records_survive_ledger_advance_past_default_ttl() {
 
     assert_eq!(client.get_incident(&id).severity, Severity::Sev2);
     assert_eq!(client.get_action_items(&id).len(), 1);
+}
+#[test]
+#[should_panic(expected = "Error(Contract, #11)")]
+fn root_cause_cannot_be_rewritten_once_closed() {
+    let env = Env::default();
+    let (client, admin) = setup(&env);
+    let id = open(&env, &client, Severity::Sev3);
+    client.update_status(&admin, &id, &Status::Resolved);
+    client.record_postmortem(&admin, &id, &String::from_str(&env, "Pump seal failed"));
+    client.update_status(&admin, &id, &Status::Closed);
+    client.record_postmortem(
+        &admin,
+        &id,
+        &String::from_str(&env, "Rewritten after sign-off"),
+    );
+}
+
+#[test]
+fn postmortem_event_carries_hashes_of_previous_and_new_text() {
+    let env = Env::default();
+    let (client, admin) = setup(&env);
+    let id = open(&env, &client, Severity::Sev3);
+    client.update_status(&admin, &id, &Status::Resolved);
+
+    let first = String::from_str(&env, "Pump seal failed");
+    let second = String::from_str(&env, "Pump seal failed under load");
+    client.record_postmortem(&admin, &id, &first);
+    client.record_postmortem(&admin, &id, &second);
+
+    let events = env.events().all();
+    let last = events.last().unwrap();
+    let data =
+        <(u64, soroban_sdk::BytesN<32>, soroban_sdk::BytesN<32>)>::try_from_val(&env, &last.2)
+            .unwrap();
+    let hash = |s: &String| env.crypto().sha256(&s.clone().to_xdr(&env)).to_bytes();
+    assert_eq!(data, (id, hash(&first), hash(&second)));
+    assert_ne!(data.1, data.2);
 }

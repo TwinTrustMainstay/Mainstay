@@ -13,8 +13,8 @@ mod test;
 
 use shared::{extend_persistent_ttl, require_admin, TTL_TARGET, TTL_THRESHOLD};
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, Address,
-    Env, String, Vec,
+    contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short,
+    xdr::ToXdr, Address, BytesN, Env, String, Vec,
 };
 
 #[contracterror]
@@ -268,19 +268,28 @@ impl IncidentManagement {
 
     /// Records the root cause for an incident. Admin only. The incident must be `Resolved`
     /// or `Closed`, so the postmortem reflects a finished investigation.
+    /// Once the incident is `Closed` the root cause is immutable. The event carries a SHA-256
+    /// hash of the previous and new text, so each change is auditable without storing history.
     pub fn record_postmortem(env: Env, admin: Address, id: u64, root_cause: String) {
         require_stored_admin(&env, &admin);
         if root_cause.is_empty() {
             panic_with_error!(&env, ContractError::EmptyField);
         }
         let mut incident = load_incident(&env, id);
-        if !matches!(incident.status, Status::Resolved | Status::Closed) {
+        if incident.status == Status::Closed {
+            panic_with_error!(&env, ContractError::IncidentClosed);
+        }
+        if incident.status != Status::Resolved {
             panic_with_error!(&env, ContractError::InvalidTransition);
         }
+
+        let previous_hash = text_hash(&env, &incident.root_cause);
+        let new_hash = text_hash(&env, &root_cause);
         incident.root_cause = root_cause;
         save_incident(&env, &incident);
 
-        env.events().publish((symbol_short!("inc_pm"),), id);
+        env.events()
+            .publish((symbol_short!("inc_pm"),), (id, previous_hash, new_hash));
     }
 
     /// Adds a lessons-learned action item to an incident. Admin only. Returns the item id.
@@ -351,6 +360,13 @@ impl IncidentManagement {
     pub fn get_incident_count(env: Env) -> u64 {
         env.storage().instance().get(&DataKey::NextId).unwrap_or(1) - 1
     }
+}
+
+/// SHA-256 of the XDR encoding of a text field. The XDR form includes the length, so two
+/// different strings never share an encoding.
+fn text_hash(env: &Env, text: &String) -> BytesN<32> {
+    let bytes = text.clone().to_xdr(env);
+    env.crypto().sha256(&bytes).to_bytes()
 }
 
 fn is_major(severity: Severity) -> bool {
