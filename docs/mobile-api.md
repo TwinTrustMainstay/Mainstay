@@ -32,6 +32,13 @@ and API version negotiation. Heavy payloads stay off-chain, referenced by hash.
 - A cursor *past* `latest_seq` is rejected with `ChangeNotFound`. It never
   produces a `next_seq` beyond the head.
 
+## Head visibility
+
+`get_latest_seq` returns the total number of changes ever published, which
+shows platform activity to anyone who reads it. The call therefore requires
+a registered client. It also counts against that client's rate limit, the same
+as `sync`. Unregistered callers get `ClientNotRegistered`.
+
 ## Payload size
 
 `ChangeRecord` holds only `seq`, `kind`, `asset_id`, a 32-byte `payload_hash`,
@@ -44,7 +51,7 @@ capped at `MAX_PAGE_SIZE` (100).
 Each registered client has a fixed window (default 60 requests per 60 seconds),
 set by the admin with `set_rate_limit` within the bounds
 `1..=10_000` requests and `1..=86_400` seconds. `sync`, `pull_notifications`,
-`subscribe` and `unsubscribe` count against the window. Clients must
+`get_latest_seq`, `subscribe` and `unsubscribe` count against the window. Clients must
 authenticate, so the limit cannot be bypassed by changing arguments.
 
 ## Versioning policy

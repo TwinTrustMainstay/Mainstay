@@ -449,8 +449,16 @@ impl MobileApi {
         Ok(seq)
     }
 
-    pub fn get_latest_seq(env: Env) -> u64 {
-        latest_seq(&env)
+    /// Returns the newest sequence number. Registered clients only.
+    ///
+    /// The head is the total number of changes ever published, which reveals
+    /// platform activity to outsiders, so the call requires a registered client
+    /// and counts against its rate limit.
+    pub fn get_latest_seq(env: Env, client: Address) -> Result<u64, ContractError> {
+        client.require_auth();
+        require_registered(&env, &client)?;
+        consume_rate_limit(&env, &client)?;
+        Ok(latest_seq(&env))
     }
 
     /// Returns one retained change record.

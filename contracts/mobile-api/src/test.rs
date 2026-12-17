@@ -360,3 +360,20 @@ fn sync_rejects_cursor_past_head() {
     assert_eq!(page.next_seq, 2);
     assert_eq!(page.latest_seq, 2);
 }
+
+#[test]
+fn latest_seq_requires_a_registered_client() {
+    let (env, id, admin) = setup();
+    let client = MobileApiClient::new(&env, &id);
+    client.publish_change(&admin, &Symbol::new(&env, "maint"), &1, &hash(&env, 1));
+
+    let stranger = Address::generate(&env);
+    assert_eq!(
+        client.try_get_latest_seq(&stranger),
+        Err(Ok(ContractError::ClientNotRegistered))
+    );
+
+    let app = Address::generate(&env);
+    client.register_client(&app, &CURRENT_API_VERSION);
+    assert_eq!(client.get_latest_seq(&app), 1);
+}
