@@ -22,6 +22,12 @@ Contract token, typically native XLM.
   bonded once the balance is at or above `min_bond` and no dispute is open.
 - **Good performance**: `record_performance(good = true)` extends the good-job streak.
 - **Poor performance**: `record_performance(good = false)` resets the streak to zero.
+- **Contesting a poor job**: an engineer calls `open_performance_dispute(engineer, entry_index,
+  reason, evidence_hash)`, where `entry_index` is the position of a `PoorJob` entry in
+  `get_history`. The dispute references a copy of that entry. It uses the same freeze and
+  resolution as an admin dispute, and only the admin can close it with `resolve_dispute`. The
+  engineer cannot contest a non-poor entry, and only one dispute can be open at a time.
+  Contesting emits `perf_cnt`.
 - **Dispute**: `open_dispute` freezes withdrawals and makes the engineer not bonded.
   The reason must be non-empty and at most 256 bytes. `resolve_dispute` lifts the freeze
   without penalty.
@@ -48,7 +54,9 @@ first. `limit` is capped at 50. An `offset` past the end returns an empty list. 
 - Use `open_dispute` while investigating. Do not slash during an open dispute unless the
   dispute is being upheld.
 - Keep the treasury under multisig control, since it holds all slashed funds.
+- Review engineer contests before resolving them. Resolving does not change the streak.
+  Record a good job if the contested poor job was wrong, so recovery is earned on the record.
 - Pause during an exploit or a bad slashing campaign. `pause` (admin only) blocks every
-  state-changing call: `post_bond`, `record_performance`, `open_dispute`, `resolve_dispute`,
-  `slash` and `withdraw_bond`. Read-only calls stay available, and `is_paused` reports the
+  state-changing call: `post_bond`, `record_performance`, `open_dispute`, `open_performance_dispute`,
+  `resolve_dispute`, `slash` and `withdraw_bond`. Read-only calls stay available, and `is_paused` reports the
   state. `unpause` restores normal operation. Pause and unpause emit `bond_pau` and `bond_unp`.

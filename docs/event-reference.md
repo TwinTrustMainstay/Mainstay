@@ -365,6 +365,7 @@ Pause and unpause also emit events, so an indexer can alert when the contract is
 | `disp_opn` | `open_dispute` | `(Symbol("disp_opn"))` | `(engineer: Address, dispute_id: u32, admin: Address, reason: String, evidence_hash: BytesN<32>)` |
 | `bond_disp` | `resolve_dispute` | `(Symbol("bond_disp"))` | `(engineer: Address, dispute_id: u32, outcome: DisputeOutcome)` |
 | `bond_trnc` | history cap reached on any write | `(Symbol("bond_trnc"))` | `(engineer: Address, dropped_kind: EventKind)` |
+| `perf_cnt` | `open_performance_dispute` | `(Symbol("perf_cnt"))` | `(engineer: Address, dispute_id: u32, entry_index: u32, reason: String, evidence_hash: BytesN<32>)` |
 | `bond_pau` | `pause` | `(Symbol("bond_pau"))` | `(admin: Address, timestamp: u64)` |
 | `bond_unp` | `unpause` | `(Symbol("bond_unp"))` | `(admin: Address, timestamp: u64)` |
 
@@ -393,7 +394,11 @@ Decoding rules:
    Newer kinds may be added later under a new schema version.
 3. Entries are never rewritten. An entry keeps the `schema_version` it was written with, so
    old and new entries can sit in the same history. Do not assume one version per engineer.
-4. `get_history_dropped` counts entries removed by the 50-entry cap. Entries removed this way
+4. `DisputeOpened` entries do not say who opened the dispute. Read `get_dispute` for
+   `opened_by`. An engineer dispute has `opened_by` equal to the engineer and a non-empty
+   `contested_entry`. An admin dispute has an empty `contested_entry`. The `perf_cnt` event
+   marks an engineer dispute when it is opened.
+5. `get_history_dropped` counts entries removed by the 50-entry cap. Entries removed this way
    are gone from history, so a complete index must be built from `bond_*` events, not from
    history alone.
 

@@ -79,6 +79,10 @@ pub enum ContractError {
     ReasonTooLong = 14,
     /// The contract is paused; state-changing calls are blocked until it is unpaused.
     Paused = 15,
+    /// No history entry exists at the given index.
+    EntryNotFound = 16,
+    /// The history entry at the given index is not a poor job, so it cannot be contested.
+    NotAPoorJob = 17,
 }
 
 /// Outcome recorded when a dispute is resolved.
@@ -137,6 +141,11 @@ pub struct Dispute {
     pub reason: String,
     /// Hash of the off-chain evidence supporting the dispute.
     pub evidence_hash: BytesN<32>,
+    /// Copy of the poor-job history entry this dispute contests. Holds one entry for an
+    /// engineer dispute and none for an admin dispute. It is a copy, so the audit record
+    /// survives later history truncation. (`Option` is not used here because the SDK does
+    /// not support `Option` of a contract struct as a field.)
+    pub contested_entry: Vec<BondEvent>,
 }
 
 #[contracttype]
@@ -244,6 +253,57 @@ fn save_dispute(env: &Env, engineer: &Address, dispute: &Dispute) {
     extend_persistent_ttl(env, key);
 }
 
+fn validate_reason(env: &Env, reason: &String) {
+    if reason.is_empty() {
+        panic_with_error!(env, ContractError::EmptyReason);
+    }
+    if reason.len() > MAX_REASON_LEN {
+        panic_with_error!(env, ContractError::ReasonTooLong);
+    }
+}
+
+fn load_history(env: &Env, engineer: &Address) -> Vec<BondEvent> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::History(engineer.clone()))
+        .unwrap_or_else(|| Vec::new(env))
+}
+
+/// Writes a new open dispute for an existing bond and returns its identifier. Callers are
+/// responsible for authorization, pause checks and reason validation.
+fn start_dispute(
+    env: &Env,
+    engineer: &Address,
+    opened_by: Address,
+    reason: String,
+    evidence_hash: BytesN<32>,
+    contested_entry: Vec<BondEvent>,
+) -> u32 {
+    let mut bond = load_existing_bond(env, engineer);
+    if bond.dispute_open {
+        panic_with_error!(env, ContractError::DisputeAlreadyOpen);
+    }
+    bond.dispute_count += 1;
+    bond.dispute_open = true;
+    bond.dispute_opened_at = env.ledger().timestamp();
+    save_bond(env, engineer, &bond);
+    save_dispute(
+        env,
+        engineer,
+        &Dispute {
+            id: bond.dispute_count,
+            outcome: DisputeOutcome::Pending,
+            slashed_total: 0,
+            opened_by,
+            reason,
+            evidence_hash,
+            contested_entry,
+        },
+    );
+    record(env, engineer, EventKind::DisputeOpened, 0);
+    bond.dispute_count
+}
+
 fn record(env: &Env, engineer: &Address, kind: EventKind, amount: i128) {
     let key = DataKey::History(engineer.clone());
     let mut history: Vec<BondEvent> = env
@@ -341,39 +401,61 @@ impl EngineerBond {
     ) -> u32 {
         require_stored_admin(&env, &admin);
         ensure_not_paused(&env);
-        if reason.is_empty() {
-            panic_with_error!(&env, ContractError::EmptyReason);
-        }
-        if reason.len() > MAX_REASON_LEN {
-            panic_with_error!(&env, ContractError::ReasonTooLong);
-        }
-        let mut bond = load_existing_bond(&env, &engineer);
-        if bond.dispute_open {
-            panic_with_error!(&env, ContractError::DisputeAlreadyOpen);
-        }
-        bond.dispute_count += 1;
-        bond.dispute_open = true;
-        bond.dispute_opened_at = env.ledger().timestamp();
-        save_bond(&env, &engineer, &bond);
-        save_dispute(
+        validate_reason(&env, &reason);
+        let dispute_id = start_dispute(
             &env,
             &engineer,
-            &Dispute {
-                id: bond.dispute_count,
-                outcome: DisputeOutcome::Pending,
-                slashed_total: 0,
-                opened_by: admin.clone(),
-                reason: reason.clone(),
-                evidence_hash: evidence_hash.clone(),
-            },
+            admin.clone(),
+            reason.clone(),
+            evidence_hash.clone(),
+            Vec::new(&env),
         );
-        record(&env, &engineer, EventKind::DisputeOpened, 0);
 
         env.events().publish(
             (symbol_short!("disp_opn"),),
-            (engineer, bond.dispute_count, admin, reason, evidence_hash),
+            (engineer, dispute_id, admin, reason, evidence_hash),
         );
-        bond.dispute_count
+        dispute_id
+    }
+
+    /// Lets an engineer contest a poor job recorded against them. Opens a dispute that
+    /// references the history entry at `entry_index` (as returned by `get_history` at the
+    /// time of the call). The entry must be a `PoorJob`. A copy of it is stored with the
+    /// dispute.
+    ///
+    /// The dispute uses the same flow as [`EngineerBond::open_dispute`]: it blocks withdrawal
+    /// and slashing until the admin closes it with `resolve_dispute`. Only one dispute can be
+    /// open at a time. The engineer must already have a bond. Emits `perf_cnt`.
+    pub fn open_performance_dispute(
+        env: Env,
+        engineer: Address,
+        entry_index: u32,
+        reason: String,
+        evidence_hash: BytesN<32>,
+    ) -> u32 {
+        engineer.require_auth();
+        ensure_not_paused(&env);
+        validate_reason(&env, &reason);
+        let entry = load_history(&env, &engineer)
+            .get(entry_index)
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::EntryNotFound));
+        if entry.kind != EventKind::PoorJob {
+            panic_with_error!(&env, ContractError::NotAPoorJob);
+        }
+        let dispute_id = start_dispute(
+            &env,
+            &engineer,
+            engineer.clone(),
+            reason.clone(),
+            evidence_hash.clone(),
+            Vec::from_array(&env, [entry]),
+        );
+
+        env.events().publish(
+            (symbol_short!("perf_cnt"),),
+            (engineer, dispute_id, entry_index, reason, evidence_hash),
+        );
+        dispute_id
     }
 
     /// Closes an open dispute and records its outcome.
@@ -531,10 +613,7 @@ impl EngineerBond {
     }
 
     pub fn get_history(env: Env, engineer: Address) -> Vec<BondEvent> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::History(engineer))
-            .unwrap_or_else(|| Vec::new(&env))
+        load_history(&env, &engineer)
     }
 
     /// Returns up to `limit` history entries for the engineer, oldest first, starting at
@@ -546,11 +625,7 @@ impl EngineerBond {
         offset: u32,
         limit: u32,
     ) -> Vec<BondEvent> {
-        let history: Vec<BondEvent> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::History(engineer))
-            .unwrap_or_else(|| Vec::new(&env));
+        let history = load_history(&env, &engineer);
         let mut page = Vec::new(&env);
         let end = offset
             .saturating_add(limit.min(MAX_HISTORY))
