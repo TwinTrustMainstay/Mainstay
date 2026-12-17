@@ -415,11 +415,13 @@ The `governance` contract implements voting shares, proposals, quorum-based voti
 | 14 | `InvalidAuthorityValidity` | The authority's validity end is not in the future. |
 | 15 | `HistoryFull` | The authority history has reached `MAX_HISTORY_ENTRIES` (200). |
 | 16 | `InvalidRevocationTime` | A revocation was set to take effect in the future. |
+| 17 | `InvalidSignature` | The attestation's Ed25519 signature does not verify against the authority key. Nothing is stored. |
 
 
 - **`AuthorityExpired`** – the TSA key's window has ended. Renew the authority (`renew_authority`) or use a current key.
 - **`AuthorityRevoked`** – the key is revoked. Obtain attestations from the replacement authority. Revoked keys cannot be re-registered.
 - **`FutureTimestamp`** – the TSA's clock is ahead of the ledger. Check the relayer's clock sync.
+- **`InvalidSignature`** – the attestation was altered or signed with a different key or domain tag. Re-sign the exact message in [timestamping.md](timestamping.md#integrating-an-external-tsa) with the registered key.
 - **`HistoryFull`** – archive `get_authority_history` off-chain, then start a new deployment if the log has to be reset.
 
 ## Common patterns across all contracts

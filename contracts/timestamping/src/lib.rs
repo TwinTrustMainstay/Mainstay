@@ -25,6 +25,7 @@
 #[cfg(test)]
 mod test;
 
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, Address, Bytes, BytesN, Env,
     Symbol, Vec,
@@ -44,6 +45,8 @@ pub const MAX_RECORD_VALIDITY_SECS: u64 = 20 * 365 * 24 * 60 * 60;
 pub const MAX_CLOCK_SKEW_SECS: u64 = 300;
 /// Authority history entries retained for audit.
 pub const MAX_HISTORY_ENTRIES: u32 = 200;
+/// Longest signed attestation message: the longest domain tag plus `record_id`, `record_hash` and `timestamp`.
+const MAX_MESSAGE_LEN: usize = 128;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -77,6 +80,8 @@ pub enum ContractError {
     HistoryFull = 15,
     /// A revocation cannot take effect in the future.
     InvalidRevocationTime = 16,
+    /// The attestation's Ed25519 signature does not verify against the authority key.
+    InvalidSignature = 17,
 }
 
 #[contracttype]
@@ -167,6 +172,25 @@ fn append_history(env: &Env, event: AuthorityEvent) -> Result<(), ContractError>
     history.push_back(event);
     env.storage().persistent().set(&DataKey::History, &history);
     Ok(())
+}
+
+/// Verifies an Ed25519 signature over `msg` without trapping.
+///
+/// The host `ed25519_verify` aborts the invocation on a bad signature, so it
+/// cannot report a typed result. This check runs in software and returns `false`
+/// for any signature or key that does not verify.
+fn ed25519_verifies(msg: &Bytes, public_key: &BytesN<32>, signature: &BytesN<64>) -> bool {
+    let len = msg.len() as usize;
+    if len > MAX_MESSAGE_LEN {
+        return false;
+    }
+    let mut buf = [0u8; MAX_MESSAGE_LEN];
+    msg.copy_into_slice(&mut buf[..len]);
+    let Ok(key) = VerifyingKey::from_bytes(&public_key.to_array()) else {
+        return false;
+    };
+    let sig = Signature::from_bytes(&signature.to_array());
+    key.verify(&buf[..len], &sig).is_ok()
 }
 
 /// Builds the signed message: `domain || record_id (8 bytes BE) || record_hash || timestamp (8 bytes BE)`.
@@ -374,7 +398,9 @@ impl Timestamping {
         check_authority_window(&auth, timestamp, now)?;
 
         let msg = attestation_message(&env, TSA_DOMAIN, record_id, &record_hash, timestamp);
-        env.crypto().ed25519_verify(&authority, &msg, &signature);
+        if !ed25519_verifies(&msg, &authority, &signature) {
+            return Err(ContractError::InvalidSignature);
+        }
 
         let record = TimestampedRecord {
             record_id,
@@ -425,7 +451,9 @@ impl Timestamping {
             &record.record_hash,
             timestamp,
         );
-        env.crypto().ed25519_verify(&authority, &msg, &signature);
+        if !ed25519_verifies(&msg, &authority, &signature) {
+            return Err(ContractError::InvalidSignature);
+        }
 
         record.last_timestamp = timestamp;
         record.renewal_count += 1;
@@ -449,9 +477,8 @@ impl Timestamping {
     }
 
     /// Re-checks the stored creation signature, and the renewal signature if
-    /// present, against the authority key. Returns `true` if they verify. The host
-    /// traps if a signature does not verify, which cannot happen for records
-    /// accepted by this contract.
+    /// present, against the authority key. Returns `false` if either does not
+    /// verify, so a tampered record is reported rather than trapping the caller.
     pub fn verify_timestamp_signature(env: Env, record_id: u64) -> Result<bool, ContractError> {
         let record: TimestampedRecord = env
             .storage()
@@ -465,8 +492,9 @@ impl Timestamping {
             &record.record_hash,
             record.created_at,
         );
-        env.crypto()
-            .ed25519_verify(&record.authority, &creation, &record.creation_signature);
+        if !ed25519_verifies(&creation, &record.authority, &record.creation_signature) {
+            return Ok(false);
+        }
         if let Some(sig) = record.renewal_signature.clone() {
             let renewal = attestation_message(
                 &env,
@@ -475,8 +503,9 @@ impl Timestamping {
                 &record.record_hash,
                 record.last_timestamp,
             );
-            env.crypto()
-                .ed25519_verify(&record.authority, &renewal, &sig);
+            if !ed25519_verifies(&renewal, &record.authority, &sig) {
+                return Ok(false);
+            }
         }
         Ok(true)
     }

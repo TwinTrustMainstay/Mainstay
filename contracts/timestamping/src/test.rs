@@ -364,8 +364,8 @@ fn front_run_squatting_does_not_block_rightful_submitter() {
     );
 }
 
-/// Issue #1984: an invalid Ed25519 signature must surface as a typed contract
-/// error, not as a host trap. A trap reaches callers as an abort with no
+/// Issues #1984 and #2100: an invalid Ed25519 signature must surface as a typed
+/// contract error, not as a host trap. A trap reaches callers as an abort with no
 /// ContractError, so `try_` returns `Err(Err(_))` rather than `Err(Ok(_))`.
 #[test]
 fn invalid_signature_returns_contract_error_not_host_panic() {
@@ -376,12 +376,108 @@ fn invalid_signature_returns_contract_error_not_host_panic() {
 
     let other = SigningKey::from_bytes(&[8u8; 32]);
     let bad = sign(&other, &c.env, TSA_DOMAIN, 9, &hash, NOW);
-    let res = client.try_submit_timestamp(&9, &hash_b, &NOW, &c.tsa_pub, &bad);
-    assert!(
-        matches!(res, Err(Ok(_))),
-        "invalid signature trapped in the host instead of returning a ContractError"
+    assert_eq!(
+        client.try_submit_timestamp(&9, &hash_b, &NOW, &c.tsa_pub, &bad),
+        Err(Ok(ContractError::InvalidSignature))
     );
 
     // The rejected attestation must not leave a record behind.
     assert!(client.try_get_timestamped_record(&9).is_err());
+}
+
+/// Issue #2100: a creation signature with one flipped bit is rejected with
+/// `InvalidSignature`, and no record is stored.
+#[test]
+fn tampered_creation_signature_is_rejected() {
+    let c = setup();
+    let client = TimestampingClient::new(&c.env, &c.id);
+    let hash = [12u8; 32];
+    let hash_b = BytesN::from_array(&c.env, &hash);
+
+    let mut sig = sign(&c.tsa, &c.env, TSA_DOMAIN, 20, &hash, NOW).to_array();
+    sig[0] ^= 0x01;
+    let tampered = BytesN::from_array(&c.env, &sig);
+    assert_eq!(
+        client.try_submit_timestamp(&20, &hash_b, &NOW, &c.tsa_pub, &tampered),
+        Err(Ok(ContractError::InvalidSignature))
+    );
+    assert!(client.try_get_timestamped_record(&20).is_err());
+}
+
+/// Issue #2100: a renewal signature with one flipped bit is rejected with
+/// `InvalidSignature`, and the stored record keeps its previous timestamp.
+#[test]
+fn tampered_renewal_signature_is_rejected() {
+    let c = setup();
+    let client = TimestampingClient::new(&c.env, &c.id);
+    let hash = [13u8; 32];
+    let hash_b = BytesN::from_array(&c.env, &hash);
+    client.submit_timestamp(
+        &21,
+        &hash_b,
+        &NOW,
+        &c.tsa_pub,
+        &sign(&c.tsa, &c.env, TSA_DOMAIN, 21, &hash, NOW),
+    );
+
+    let later = NOW + ONE_YEAR;
+    c.env.ledger().with_mut(|l| l.timestamp = later);
+    let mut sig = sign(&c.tsa, &c.env, RENEWAL_DOMAIN, 21, &hash, later).to_array();
+    sig[63] ^= 0x80;
+    let tampered = BytesN::from_array(&c.env, &sig);
+    assert_eq!(
+        client.try_renew_timestamp(&21, &later, &c.tsa_pub, &tampered),
+        Err(Ok(ContractError::InvalidSignature))
+    );
+    let rec = client.get_timestamped_record(&21);
+    assert_eq!(rec.last_timestamp, NOW);
+    assert_eq!(rec.renewal_count, 0);
+}
+
+/// Issue #2100: `verify_timestamp_signature` returns `false` for a stored record
+/// whose creation or renewal signature no longer verifies, instead of trapping.
+#[test]
+fn verify_reports_false_for_tampered_stored_signatures() {
+    let c = setup();
+    let client = TimestampingClient::new(&c.env, &c.id);
+    let hash = [14u8; 32];
+    let hash_b = BytesN::from_array(&c.env, &hash);
+    client.submit_timestamp(
+        &22,
+        &hash_b,
+        &NOW,
+        &c.tsa_pub,
+        &sign(&c.tsa, &c.env, TSA_DOMAIN, 22, &hash, NOW),
+    );
+    assert!(client.verify_timestamp_signature(&22));
+
+    // Corrupt the stored creation signature, as storage damage would.
+    let mut rec = client.get_timestamped_record(&22);
+    let mut bad_creation = rec.creation_signature.to_array();
+    bad_creation[10] ^= 0x04;
+    rec.creation_signature = BytesN::from_array(&c.env, &bad_creation);
+    c.env.as_contract(&c.id, || {
+        c.env
+            .storage()
+            .persistent()
+            .set(&crate::DataKey::Record(22), &rec);
+    });
+    assert!(!client.verify_timestamp_signature(&22));
+
+    // A record with an intact creation signature and a corrupted renewal signature.
+    let mut rec = client.get_timestamped_record(&22);
+    rec.creation_signature = BytesN::from_array(
+        &c.env,
+        &sign(&c.tsa, &c.env, TSA_DOMAIN, 22, &hash, NOW).to_array(),
+    );
+    let mut bad_renewal = sign(&c.tsa, &c.env, RENEWAL_DOMAIN, 22, &hash, NOW).to_array();
+    bad_renewal[0] ^= 0x01;
+    rec.renewal_signature = Some(BytesN::from_array(&c.env, &bad_renewal));
+    c.env.as_contract(&c.id, || {
+        c.env
+            .storage()
+            .persistent()
+            .set(&crate::DataKey::Record(22), &rec);
+    });
+    assert!(!client.verify_timestamp_signature(&22));
 }

@@ -57,8 +57,10 @@ The separate domain tags stop a creation attestation from being replayed as a re
 - The TSA's honesty and key security are the root of trust. A compromised key can
   sign any time up to its revocation point, so revoke promptly and choose
   `effective_from` carefully.
-- `verify_timestamp_signature` traps on an invalid signature instead of returning
-  `false`. This cannot happen for accepted records, since they were checked when stored.
+- Invalid signatures never trap. `submit_timestamp` and `renew_timestamp` return
+  `InvalidSignature`, and `verify_timestamp_signature` returns `false` for a stored
+  record whose signature no longer verifies. Signatures are checked in software
+  because the host `ed25519_verify` aborts instead of returning a result.
 - Authority history is capped at `MAX_HISTORY_ENTRIES` (200). When it is full,
   `add_authority`, `renew_authority` and `revoke_authority` fail with `HistoryFull`.
   Archive the history off-chain before it fills.
