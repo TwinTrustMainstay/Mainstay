@@ -33,10 +33,18 @@ fn setup(env: &Env) -> Ctx<'_> {
     Ctx { env, client, admin }
 }
 
+/// Mints shares to a fresh holder in its own ledger. The ledger then advances, so
+/// the holder can propose from a later ledger than the one it was funded in.
 fn holder(ctx: &Ctx, shares: u64) -> Address {
     let addr = Address::generate(ctx.env);
     ctx.client.mint_shares(&ctx.admin, &addr, &shares);
+    next_ledger(ctx.env);
     addr
+}
+
+fn next_ledger(env: &Env) {
+    env.ledger()
+        .with_mut(|li| li.sequence_number += 1);
 }
 
 fn contract_err(code: ContractError) -> soroban_sdk::Error {
@@ -259,6 +267,41 @@ fn invalid_config_is_rejected() {
         client.try_initialize(&admin, &bad),
         Err(Ok(contract_err(ContractError::InvalidConfig)))
     );
+}
+
+#[test]
+fn shares_borrowed_within_one_ledger_do_not_qualify_a_proposer() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let lender = holder(&ctx, 100);
+    let borrower = Address::generate(&env);
+
+    // Borrow the shares, propose, and return them, all in the same ledger.
+    ctx.client.transfer_shares(&lender, &borrower, &100);
+    assert_eq!(
+        ctx.client
+            .try_create_proposal(&borrower, &title(&env), &param_kind(1)),
+        Err(Ok(contract_err(ContractError::InsufficientShares)))
+    );
+    ctx.client.transfer_shares(&borrower, &lender, &100);
+    assert_eq!(
+        ctx.client
+            .try_create_proposal(&borrower, &title(&env), &param_kind(1)),
+        Err(Ok(contract_err(ContractError::InsufficientShares)))
+    );
+}
+
+#[test]
+fn shares_held_since_an_earlier_ledger_qualify_a_proposer() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let lender = holder(&ctx, 100);
+    let holder_b = Address::generate(&env);
+
+    ctx.client.transfer_shares(&lender, &holder_b, &100);
+    next_ledger(&env);
+    ctx.client
+        .create_proposal(&holder_b, &title(&env), &param_kind(1));
 }
 
 #[test]

@@ -5,7 +5,9 @@
 //! * **Voting shares**: the admin bootstraps holders with shares. Holders can
 //!   transfer them. Voting weight equals the voter's share balance.
 //! * **Proposals**: any holder with at least `min_proposal_shares` can propose a
-//!   parameter change or a treasury funding grant.
+//!   parameter change or a treasury funding grant. The minimum is measured on the
+//!   holder's balance at the start of the current ledger, so shares borrowed and
+//!   returned within one ledger do not qualify (issue #2113).
 //! * **Voting**: one vote per holder per proposal. Vote weight is the holder's
 //!   balance *at proposal creation*, the same point the quorum base is taken, so
 //!   shares received after a proposal is created carry no weight on it (issue
@@ -219,6 +221,9 @@ enum DataKey {
     LatestSnapshot,
     /// Ledger timestamp until which the holder's shares are locked by a vote.
     LockedUntil(Address),
+    /// `(ledger_sequence, balance)`: the holder's balance before its first share
+    /// change in that ledger. Used for proposer eligibility (issue #2113).
+    LedgerStartBalance(Address),
     Treasury,
     NextProposalId,
     Proposal(u64),
@@ -329,7 +334,37 @@ fn balance_at(env: &Env, holder: &Address, snapshot_seq: u64) -> u64 {
     0
 }
 
+/// The holder's balance at the start of the current ledger. A share change made
+/// earlier in the same ledger does not alter this value, so shares borrowed and
+/// returned within one ledger never count toward proposer eligibility.
+fn ledger_start_balance(env: &Env, holder: &Address) -> u64 {
+    let current = env.ledger().sequence();
+    match env
+        .storage()
+        .persistent()
+        .get::<_, (u32, u64)>(&DataKey::LedgerStartBalance(holder.clone()))
+    {
+        Some((ledger, balance)) if ledger == current => balance,
+        _ => balance_of(env, holder),
+    }
+}
+
 fn set_balance(env: &Env, holder: &Address, amount: u64) {
+    let current = env.ledger().sequence();
+    let start_key = DataKey::LedgerStartBalance(holder.clone());
+    let recorded_ledger = env
+        .storage()
+        .persistent()
+        .get::<_, (u32, u64)>(&start_key)
+        .map(|(ledger, _)| ledger);
+    if recorded_ledger != Some(current) {
+        env.storage()
+            .persistent()
+            .set(&start_key, &(current, balance_of(env, holder)));
+        env.storage()
+            .persistent()
+            .extend_ttl(&start_key, shared::TTL_THRESHOLD, shared::TTL_TARGET);
+    }
     let seq = next_share_seq(env);
     record_checkpoint(env, holder, balance_of(env, holder), seq);
     let key = DataKey::Shares(holder.clone());
@@ -508,7 +543,8 @@ impl Governance {
     /// The new proposal id.
     ///
     /// # Panics
-    /// - [`ContractError::InsufficientShares`] if the proposer is below the minimum (or holds none)
+    /// - [`ContractError::InsufficientShares`] if the proposer is below the minimum (or holds none).
+    ///   The minimum is checked against the proposer's balance at the start of the current ledger.
     /// - [`ContractError::InvalidProposal`] if the title is empty or longer than [`MAX_TITLE_LEN`],
     ///   or a funding amount is zero
     /// - [`ContractError::InvalidConfig`] if a `Config` proposal carries an out-of-range setting
@@ -519,7 +555,9 @@ impl Governance {
     pub fn create_proposal(env: Env, proposer: Address, title: String, kind: ProposalKind) -> u64 {
         proposer.require_auth();
         let config = load_config(&env);
-        let power = balance_of(&env, &proposer);
+        // Eligibility uses the balance at the start of this ledger, not the live
+        // balance, so shares borrowed and returned in the same ledger do not count (#2113).
+        let power = ledger_start_balance(&env, &proposer);
         if power == 0 || power < config.min_proposal_shares {
             panic_with_error!(&env, ContractError::InsufficientShares);
         }
