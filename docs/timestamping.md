@@ -47,6 +47,10 @@ The separate domain tags stop a creation attestation from being replayed as a re
 - **Expiry and renewal.** A timestamp is valid for `record_validity` (default 5 years,
   configurable from 1 to 20 years). After that, `is_timestamp_valid` is false until a
   renewal extends it. A renewal must have a time later than `last_timestamp`.
+- **Renewing authority.** A record can be renewed only by the authority that created it.
+  A renewal signed by any other authority is rejected with `AuthorityMismatch`, even if
+  that authority is trusted. Otherwise the stored renewal would fail
+  `verify_timestamp_signature`.
 - **Authority rotation.** An authority's validity window (`valid_until`) limits the
   times it may attest to. Renewals are rejected once the window ends.
 - **Revocation.** `revoke_authority` takes an `effective_from` time, which may be in the

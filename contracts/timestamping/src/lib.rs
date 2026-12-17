@@ -77,6 +77,8 @@ pub enum ContractError {
     HistoryFull = 15,
     /// A revocation cannot take effect in the future.
     InvalidRevocationTime = 16,
+    /// A renewal was signed by an authority other than the one that created the record.
+    AuthorityMismatch = 17,
 }
 
 #[contracttype]
@@ -417,9 +419,11 @@ impl Timestamping {
         Ok(())
     }
 
-    /// Extends a record with a later TSA attestation. The record must not have
-    /// expired. The new time must be later than `last_timestamp`. If the
-    /// authority has been revoked, the renewal time must be before `revoked_at`.
+    /// Extends a record with a later attestation from the authority that created
+    /// it. The record must not have expired, and the new time must be later than
+    /// `last_timestamp`. A renewal signed by any other authority is rejected with
+    /// `AuthorityMismatch`. If that authority has been revoked, the renewal time
+    /// must be before `revoked_at`.
     pub fn renew_timestamp(
         env: Env,
         record_id: u64,
@@ -433,6 +437,9 @@ impl Timestamping {
             .persistent()
             .get(&record_key)
             .ok_or(ContractError::RecordNotFound)?;
+        if authority != record.authority {
+            return Err(ContractError::AuthorityMismatch);
+        }
         let now = env.ledger().timestamp();
         if now >= record.expires_at {
             return Err(ContractError::RecordExpired);

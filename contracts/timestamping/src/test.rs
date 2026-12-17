@@ -452,3 +452,45 @@ fn renewal_after_revocation_is_rejected_for_records_issued_after_it() {
     );
     assert_eq!(client.get_timestamped_record(&21).renewal_count, 0);
 }
+
+/// #2099: a renewal signed by a trusted authority other than the record's creator
+/// must be rejected. Accepting it would store a renewal that
+/// `verify_timestamp_signature` later fails to verify.
+#[test]
+fn renewal_from_another_trusted_authority_is_rejected() {
+    let c = setup();
+    let client = TimestampingClient::new(&c.env, &c.id);
+    let hash = [22u8; 32];
+    let hash_b = BytesN::from_array(&c.env, &hash);
+    let created = NOW - 100;
+    client.submit_timestamp(
+        &30,
+        &hash_b,
+        &created,
+        &c.tsa_pub,
+        &sign(&c.tsa, &c.env, TSA_DOMAIN, 30, &hash, created),
+    );
+
+    // A second authority that the admin also trusts.
+    let other = SigningKey::from_bytes(&[12u8; 32]);
+    let other_pub = BytesN::from_array(&c.env, &other.verifying_key().to_bytes());
+    client.add_authority(&c.admin, &other_pub, &(NOW + TEN_YEARS));
+
+    let renew_sig = sign(&other, &c.env, RENEWAL_DOMAIN, 30, &hash, NOW);
+    assert_eq!(
+        client.try_renew_timestamp(&30, &NOW, &other_pub, &renew_sig),
+        Err(Ok(ContractError::AuthorityMismatch))
+    );
+
+    // The rejected renewal leaves the record untouched, and it still verifies.
+    let rec = client.get_timestamped_record(&30);
+    assert_eq!(rec.last_timestamp, created);
+    assert_eq!(rec.renewal_count, 0);
+    assert_eq!(rec.renewal_signature, None);
+    assert!(client.verify_timestamp_signature(&30));
+
+    // The record's own authority can still renew it.
+    let own_sig = sign(&c.tsa, &c.env, RENEWAL_DOMAIN, 30, &hash, NOW);
+    client.renew_timestamp(&30, &NOW, &c.tsa_pub, &own_sig);
+    assert!(client.verify_timestamp_signature(&30));
+}
