@@ -172,6 +172,9 @@ pub enum DataKey {
     Treasury,
     MinBond,
     Bond(Address),
+    /// Minimum a bond must keep when partially withdrawing. Fixed when the bond is opened
+    /// from zero, so later changes to `MinBond` do not apply to it.
+    BondFloor(Address),
     History(Address),
     Dispute(Address, u32),
     HistoryDropped(Address),
@@ -301,12 +304,38 @@ impl EngineerBond {
         token_client(&env).transfer(&engineer, &env.current_contract_address(), &amount);
 
         let mut bond = load_bond(&env, &engineer);
+        if bond.staked == 0 {
+            // Opening a bond (or reopening one fully withdrawn) adopts the minimum in force now.
+            let key = DataKey::BondFloor(engineer.clone());
+            env.storage().persistent().set(&key, &min_bond(&env));
+            extend_persistent_ttl(&env, key);
+        }
         bond.staked += amount;
         save_bond(&env, &engineer, &bond);
         record(&env, &engineer, EventKind::Posted, amount);
 
         env.events()
             .publish((symbol_short!("bond_post"),), (engineer, amount));
+    }
+
+    /// Sets the minimum bond for bonds opened from now on. Existing bonds keep the minimum
+    /// they were opened under; see [`EngineerBond::bond_floor`].
+    pub fn set_min_bond(env: Env, admin: Address, new_min: i128) {
+        require_stored_admin(&env, &admin);
+        if new_min < 0 {
+            panic_with_error!(&env, ContractError::InvalidAmount);
+        }
+        env.storage().instance().set(&DataKey::MinBond, &new_min);
+        env.events()
+            .publish((symbol_short!("min_set"),), (admin, new_min));
+    }
+
+    /// The minimum an engineer's bond must keep when partially withdrawing.
+    ///
+    /// Bonds opened before the minimum last changed keep their original floor. A bond that
+    /// predates floor tracking falls back to the current minimum.
+    pub fn bond_floor(env: Env, engineer: Address) -> i128 {
+        bond_floor_of(&env, &engineer)
     }
 
     /// Records the outcome of a job. A good job extends the streak, a poor one resets it.
@@ -501,7 +530,7 @@ impl EngineerBond {
             }
         }
         let remaining = bond.staked - amount;
-        if remaining > 0 && remaining < min_bond(&env) {
+        if remaining > 0 && remaining < bond_floor_of(&env, &engineer) {
             panic_with_error!(&env, ContractError::BelowMinimumBond);
         }
 
@@ -517,7 +546,7 @@ impl EngineerBond {
     /// True when the engineer's bond meets the minimum and no dispute is open.
     pub fn is_bonded(env: Env, engineer: Address) -> bool {
         let bond = load_bond(&env, &engineer);
-        !bond.dispute_open && bond.staked > 0 && bond.staked >= min_bond(&env)
+        !bond.dispute_open && bond.staked > 0 && bond.staked >= bond_floor_of(&env, &engineer)
     }
 
     pub fn get_bond(env: Env, engineer: Address) -> Bond {
@@ -542,4 +571,11 @@ impl EngineerBond {
 
 fn min_bond(env: &Env) -> i128 {
     env.storage().instance().get(&DataKey::MinBond).unwrap_or(0)
+}
+
+fn bond_floor_of(env: &Env, engineer: &Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::BondFloor(engineer.clone()))
+        .unwrap_or_else(|| min_bond(env))
 }

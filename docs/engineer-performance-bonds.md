@@ -12,7 +12,7 @@ Contract token, typically native XLM.
 
 | Parameter | Value | Set by |
 |-----------|-------|--------|
-| Minimum bond | `min_bond` (in token base units) | Admin at `initialize` |
+| Minimum bond | `min_bond` (in token base units) | Admin at `initialize`, changed by `set_min_bond` |
 | Treasury | Address receiving slashed funds | Admin at `initialize` |
 | Recovery streak | `RECOVERY_STREAK` = 3 good jobs | Contract constant |
 | History cap | `MAX_HISTORY` = 50 events per engineer | Contract constant |
@@ -39,7 +39,11 @@ Contract token, typically native XLM.
   does not recover, the engineer may withdraw once `SLASH_EXIT_SECS` (180 days) has passed since
   the most recent slash. This exit does not depend on the admin, see threat model EB-01.
 - **Withdrawal**: `withdraw_bond` returns tokens. A remainder above zero must stay at or above
-  `min_bond`, so the engineer either withdraws fully or keeps a valid bond.
+  the bond's floor, so the engineer either withdraws fully or keeps a valid bond.
+- **Minimum changes**: `set_min_bond` (admin) changes `min_bond` for bonds opened afterwards.
+  A bond's floor is fixed when it is opened from zero (`post_bond` into an empty bond), so an
+  existing bond keeps the minimum it was opened under. Top-ups do not change the floor.
+  `bond_floor` returns it. A bond that predates floor tracking uses the current minimum.
 
 ## History
 

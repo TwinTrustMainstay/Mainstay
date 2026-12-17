@@ -911,3 +911,98 @@ fn unlinked_slash_is_not_limited_by_any_claim() {
     assert_eq!(ctx.client.get_bond(&eng).slashed_total, 450);
     assert_eq!(ctx.client.get_dispute(&eng, &id).slashed_total, 200);
 }
+
+#[test]
+fn partial_withdrawal_allowed_after_minimum_is_raised_for_existing_bond() {
+    let env = Env::default();
+    let ctx = setup(&env, 100);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+
+    ctx.client.set_min_bond(&ctx.admin, &400);
+
+    // Opened under a minimum of 100, so the floor stays at 100 after the raise.
+    assert_eq!(ctx.client.bond_floor(&eng), 100);
+    ctx.client.withdraw_bond(&eng, &100);
+    let bond = ctx.client.get_bond(&eng);
+    assert_eq!(bond.staked, 400);
+    assert_eq!(ctx.token.balance(&eng), 600);
+    assert!(ctx.client.is_bonded(&eng));
+}
+
+#[test]
+fn existing_bond_still_cannot_leave_dust_below_its_own_floor() {
+    let env = Env::default();
+    let ctx = setup(&env, 100);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    ctx.client.set_min_bond(&ctx.admin, &400);
+
+    // Remaining 50 is below the original floor of 100, so this is rejected.
+    assert!(ctx
+        .client
+        .try_withdraw_bond(&eng, &450)
+        .is_err());
+    // Withdrawing everything is still allowed.
+    ctx.client.withdraw_bond(&eng, &500);
+    assert_eq!(ctx.client.get_bond(&eng).staked, 0);
+}
+
+#[test]
+fn bond_opened_after_raise_uses_new_minimum() {
+    let env = Env::default();
+    let ctx = setup(&env, 100);
+    ctx.client.set_min_bond(&ctx.admin, &400);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+
+    assert_eq!(ctx.client.bond_floor(&eng), 400);
+    // Remaining 300 is below the new minimum of 400.
+    assert!(ctx.client.try_withdraw_bond(&eng, &200).is_err());
+    ctx.client.withdraw_bond(&eng, &100);
+    assert_eq!(ctx.client.get_bond(&eng).staked, 400);
+}
+
+#[test]
+fn reopening_a_fully_withdrawn_bond_adopts_current_minimum() {
+    let env = Env::default();
+    let ctx = setup(&env, 100);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    ctx.client.withdraw_bond(&eng, &500);
+    ctx.client.set_min_bond(&ctx.admin, &400);
+
+    ctx.client.post_bond(&eng, &500);
+    assert_eq!(ctx.client.bond_floor(&eng), 400);
+}
+
+#[test]
+fn top_up_keeps_original_floor() {
+    let env = Env::default();
+    let ctx = setup(&env, 100);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &150);
+    ctx.client.set_min_bond(&ctx.admin, &400);
+
+    ctx.client.post_bond(&eng, &100);
+    assert_eq!(ctx.client.bond_floor(&eng), 100);
+    ctx.client.withdraw_bond(&eng, &150);
+    assert_eq!(ctx.client.get_bond(&eng).staked, 100);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn non_admin_cannot_set_min_bond() {
+    let env = Env::default();
+    let ctx = setup(&env, 100);
+    let outsider = Address::generate(&env);
+    ctx.client.set_min_bond(&outsider, &400);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #4)")]
+fn set_min_bond_rejects_negative_minimum() {
+    let env = Env::default();
+    let ctx = setup(&env, 100);
+    ctx.client.set_min_bond(&ctx.admin, &-1);
+}
