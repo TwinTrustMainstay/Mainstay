@@ -7,7 +7,7 @@ use crate::{
 use soroban_sdk::{
     testutils::{Address as _, Ledger as _},
     token::{Client as TokenClient, StellarAssetClient},
-    Address, BytesN, Env, String,
+    Address, BytesN, Env, Error, String,
 };
 
 struct Ctx<'a> {
@@ -429,7 +429,12 @@ fn run_random_sequence(seed: u64, steps: u32) {
                 let _ = ctx.client.try_record_performance(&ctx.admin, eng, &good);
             }
             4 => {
-                let _ = ctx.client.try_open_dispute(&ctx.admin, eng, &String::from_str(&env, "random"), &BytesN::from_array(&env, &[1u8; 32]));
+                let _ = ctx.client.try_open_dispute(
+                    &ctx.admin,
+                    eng,
+                    &String::from_str(&env, "random"),
+                    &BytesN::from_array(&env, &[1u8; 32]),
+                );
             }
             _ => {
                 let outcome = if rng.below(2) == 0 {
@@ -675,4 +680,109 @@ fn open_dispute_rejects_reason_over_max_length() {
         &String::from_str(&env, &"r".repeat(MAX_REASON_LEN as usize + 1)),
         &test_evidence(&env),
     );
+}
+
+/// Contract error code for [`crate::ContractError::Paused`].
+fn paused_error() -> Error {
+    Error::from_contract_error(15)
+}
+
+#[test]
+fn pause_is_admin_only() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    assert!(!ctx.client.is_paused());
+    ctx.client.pause(&ctx.admin);
+    assert!(ctx.client.is_paused());
+    ctx.client.unpause(&ctx.admin);
+    assert!(!ctx.client.is_paused());
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn non_admin_cannot_pause() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let stranger = Address::generate(&env);
+    ctx.client.pause(&stranger);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn non_admin_cannot_unpause() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    ctx.client.pause(&ctx.admin);
+    let stranger = Address::generate(&env);
+    ctx.client.unpause(&stranger);
+}
+
+#[test]
+fn every_state_changing_call_is_blocked_while_paused() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 10_000);
+    // Put the engineer in a state where every mutating call would otherwise be valid:
+    // a bond, a poor job, a slash (so a withdrawal would need recovery), and no dispute.
+    ctx.client.post_bond(&eng, &1_000);
+    ctx.client.record_performance(&ctx.admin, &eng, &false);
+    ctx.client.slash(&ctx.admin, &eng, &100, &None);
+
+    ctx.client.pause(&ctx.admin);
+
+    let reason = test_reason(&env);
+    let evidence = test_evidence(&env);
+    assert_eq!(
+        ctx.client.try_post_bond(&eng, &100).unwrap_err(),
+        Ok(paused_error())
+    );
+    assert_eq!(
+        ctx.client
+            .try_record_performance(&ctx.admin, &eng, &true)
+            .unwrap_err(),
+        Ok(paused_error())
+    );
+    assert_eq!(
+        ctx.client
+            .try_open_dispute(&ctx.admin, &eng, &reason, &evidence)
+            .unwrap_err(),
+        Ok(paused_error())
+    );
+    assert_eq!(
+        ctx.client
+            .try_slash(&ctx.admin, &eng, &10, &None)
+            .unwrap_err(),
+        Ok(paused_error())
+    );
+    assert_eq!(
+        ctx.client.try_withdraw_bond(&eng, &10).unwrap_err(),
+        Ok(paused_error())
+    );
+    assert_eq!(
+        ctx.client
+            .try_resolve_dispute(&ctx.admin, &eng, &DisputeOutcome::Dismissed)
+            .unwrap_err(),
+        Ok(paused_error())
+    );
+
+    // Nothing changed while paused.
+    assert_eq!(ctx.client.get_bond(&eng).staked, 900);
+    assert_eq!(ctx.client.get_history(&eng).len(), 3);
+
+    // Read-only calls keep working.
+    assert!(ctx.client.is_paused());
+    assert_eq!(ctx.client.get_bond(&eng).slashed_total, 100);
+}
+
+#[test]
+fn unpause_restores_state_changing_calls() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.pause(&ctx.admin);
+    assert!(ctx.client.try_post_bond(&eng, &100).is_err());
+
+    ctx.client.unpause(&ctx.admin);
+    ctx.client.post_bond(&eng, &100);
+    assert_eq!(ctx.client.get_bond(&eng).staked, 100);
 }

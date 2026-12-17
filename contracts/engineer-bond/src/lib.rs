@@ -71,6 +71,8 @@ pub enum ContractError {
     EmptyReason = 13,
     /// Dispute reason exceeds [`MAX_REASON_LEN`] bytes.
     ReasonTooLong = 14,
+    /// The contract is paused; state-changing calls are blocked until it is unpaused.
+    Paused = 15,
 }
 
 /// Outcome recorded when a dispute is resolved.
@@ -150,6 +152,7 @@ pub enum DataKey {
     History(Address),
     Dispute(Address, u32),
     HistoryDropped(Address),
+    Paused,
 }
 
 #[contract]
@@ -165,6 +168,20 @@ fn stored_admin(env: &Env) -> Address {
 fn require_stored_admin(env: &Env, admin: &Address) {
     if require_admin(admin, &stored_admin(env)).is_err() {
         panic_with_error!(env, ContractError::UnauthorizedAdmin);
+    }
+}
+
+fn is_paused(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get(&DataKey::Paused)
+        .unwrap_or(false)
+}
+
+/// Blocks a state-changing call while the contract is paused.
+fn ensure_not_paused(env: &Env) {
+    if is_paused(env) {
+        panic_with_error!(env, ContractError::Paused);
     }
 }
 
@@ -267,6 +284,7 @@ impl EngineerBond {
 
     /// Locks `amount` tokens from the engineer as a performance bond.
     pub fn post_bond(env: Env, engineer: Address, amount: i128) {
+        ensure_not_paused(&env);
         engineer.require_auth();
         if amount <= 0 {
             panic_with_error!(&env, ContractError::InvalidAmount);
@@ -287,6 +305,7 @@ impl EngineerBond {
     /// The engineer must already have a bond.
     pub fn record_performance(env: Env, admin: Address, engineer: Address, good: bool) {
         require_stored_admin(&env, &admin);
+        ensure_not_paused(&env);
         let mut bond = load_existing_bond(&env, &engineer);
         if good {
             bond.good_streak = bond.good_streak.saturating_add(1);
@@ -312,6 +331,7 @@ impl EngineerBond {
         evidence_hash: BytesN<32>,
     ) -> u32 {
         require_stored_admin(&env, &admin);
+        ensure_not_paused(&env);
         if reason.is_empty() {
             panic_with_error!(&env, ContractError::EmptyReason);
         }
@@ -350,6 +370,7 @@ impl EngineerBond {
     /// Closes an open dispute and records its outcome.
     pub fn resolve_dispute(env: Env, admin: Address, engineer: Address, outcome: DisputeOutcome) {
         require_stored_admin(&env, &admin);
+        ensure_not_paused(&env);
         let mut bond = load_bond(&env, &engineer);
         if !bond.dispute_open {
             panic_with_error!(&env, ContractError::NoOpenDispute);
@@ -388,6 +409,7 @@ impl EngineerBond {
         dispute_id: Option<u32>,
     ) {
         require_stored_admin(&env, &admin);
+        ensure_not_paused(&env);
         if amount <= 0 {
             panic_with_error!(&env, ContractError::InvalidAmount);
         }
@@ -428,6 +450,7 @@ impl EngineerBond {
     /// stays `Pending`. After any slash, requires a good-job streak of at least
     /// [`RECOVERY_STREAK`]. A non-zero remaining bond must stay at or above the minimum.
     pub fn withdraw_bond(env: Env, engineer: Address, amount: i128) {
+        ensure_not_paused(&env);
         engineer.require_auth();
         if amount <= 0 {
             panic_with_error!(&env, ContractError::InvalidAmount);
@@ -460,6 +483,32 @@ impl EngineerBond {
 
         env.events()
             .publish((symbol_short!("bond_wdrw"),), (engineer, amount));
+    }
+
+    /// Halts every state-changing call: posting, performance records, disputes, slashing and
+    /// withdrawals. Read-only functions stay available. Admin only.
+    pub fn pause(env: Env, admin: Address) {
+        require_stored_admin(&env, &admin);
+        env.storage().instance().set(&DataKey::Paused, &true);
+        env.events().publish(
+            (symbol_short!("bond_pau"),),
+            (admin, env.ledger().timestamp()),
+        );
+    }
+
+    /// Lifts a pause set by [`EngineerBond::pause`]. Admin only.
+    pub fn unpause(env: Env, admin: Address) {
+        require_stored_admin(&env, &admin);
+        env.storage().instance().set(&DataKey::Paused, &false);
+        env.events().publish(
+            (symbol_short!("bond_unp"),),
+            (admin, env.ledger().timestamp()),
+        );
+    }
+
+    /// Returns whether state-changing calls are currently blocked.
+    pub fn is_paused(env: Env) -> bool {
+        is_paused(&env)
     }
 
     /// True when the engineer's bond meets the minimum and no dispute is open.

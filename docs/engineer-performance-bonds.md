@@ -44,3 +44,7 @@ Entries are capped at 50 per engineer, and the oldest are dropped first.
 - Use `open_dispute` while investigating. Do not slash during an open dispute unless the
   dispute is being upheld.
 - Keep the treasury under multisig control, since it holds all slashed funds.
+- Pause during an exploit or a bad slashing campaign. `pause` (admin only) blocks every
+  state-changing call: `post_bond`, `record_performance`, `open_dispute`, `resolve_dispute`,
+  `slash` and `withdraw_bond`. Read-only calls stay available, and `is_paused` reports the
+  state. `unpause` restores normal operation. Pause and unpause emit `bond_pau` and `bond_unp`.
