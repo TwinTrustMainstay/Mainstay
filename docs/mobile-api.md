@@ -66,7 +66,10 @@ capped at `MAX_PAGE_SIZE` (100).
 
 Each registered client has a fixed window (default 60 requests per 60 seconds),
 set by the admin with `set_rate_limit` within the bounds
-`1..=10_000` requests and `1..=86_400` seconds. `sync`, `pull_notifications`,
+`1..=10_000` requests and `1..=86_400` seconds.
+A change to these settings restarts every client's current window under the new
+limit, so a tightened limit applies at once. Each client then gets the new budget
+from a fresh window, and no client stays stuck over the new limit. `sync`, `pull_notifications`,
 `get_latest_seq`, `subscribe` and `unsubscribe` count against the window. Clients must
 authenticate, so the limit cannot be bypassed by changing arguments.
 

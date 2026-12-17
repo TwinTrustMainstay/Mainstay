@@ -139,6 +139,9 @@ pub struct SyncPage {
 pub struct RateWindow {
     pub window_start: u64,
     pub count: u32,
+    /// Config epoch the window was counted under. A window from an older epoch
+    /// is stale, so a new `set_rate_limit` takes effect immediately.
+    pub epoch: u64,
 }
 
 #[contracttype]
@@ -146,6 +149,7 @@ pub struct RateWindow {
 enum DataKey {
     Admin,
     RateLimit,
+    RateEpoch,
     LatestSeq,
     FirstSeq,
     Change(u64),
@@ -184,6 +188,13 @@ fn rate_limit_config(env: &Env) -> RateLimitConfig {
             max_requests: DEFAULT_RATE_LIMIT_REQUESTS,
             window_secs: DEFAULT_RATE_LIMIT_WINDOW_SECS,
         })
+}
+
+fn rate_epoch(env: &Env) -> u64 {
+    env.storage()
+        .instance()
+        .get(&DataKey::RateEpoch)
+        .unwrap_or(0)
 }
 
 fn require_admin(env: &Env, admin: &Address) -> Result<(), ContractError> {
@@ -227,16 +238,21 @@ fn require_active(env: &Env, client: &Address) -> Result<ClientInfo, ContractErr
 fn consume_rate_limit(env: &Env, client: &Address) -> Result<(), ContractError> {
     let cfg = rate_limit_config(env);
     let now = env.ledger().timestamp();
+    let epoch = rate_epoch(env);
     let key = DataKey::Window(client.clone());
     let mut window: RateWindow = env.storage().persistent().get(&key).unwrap_or(RateWindow {
         window_start: now,
         count: 0,
+        epoch,
     });
 
-    if now.saturating_sub(window.window_start) >= cfg.window_secs {
+    // Start a fresh window when the old one has expired or was counted under a
+    // previous rate-limit config, so tightening the limit cannot strand a client.
+    if window.epoch != epoch || now.saturating_sub(window.window_start) >= cfg.window_secs {
         window = RateWindow {
             window_start: now,
             count: 0,
+            epoch,
         };
     }
     if window.count >= cfg.max_requests {
@@ -446,6 +462,9 @@ impl MobileApi {
     }
 
     /// Sets the per-client request budget. Admin only.
+    ///
+    /// Every client's current window restarts under the new settings, so a
+    /// tightened limit applies at once rather than after the old window expires.
     pub fn set_rate_limit(
         env: Env,
         admin: Address,
@@ -468,6 +487,10 @@ impl MobileApi {
                 window_secs,
             },
         );
+        // Bumping the epoch invalidates every client's current window.
+        env.storage()
+            .instance()
+            .set(&DataKey::RateEpoch, &(rate_epoch(&env) + 1));
         // Audit trail: reconstructs the limit history from events alone.
         env.events().publish(
             (soroban_sdk::symbol_short!("RATE_SET"),),

@@ -482,3 +482,53 @@ fn suspend_and_deregister_emit_events() {
     client.deregister_client(&admin, &app);
     assert!(has_event("CLI_DEREG"));
 }
+
+#[test]
+fn tightened_limit_applies_to_existing_window() {
+    let (env, id, admin) = setup();
+    let client = MobileApiClient::new(&env, &id);
+    client.set_rate_limit(&admin, &10, &60);
+    let app = Address::generate(&env);
+    client.register_client(&app, &CURRENT_API_VERSION);
+
+    // Spend 8 of the 10 requests in the current window.
+    for _ in 0..8 {
+        client.sync(&app, &0, &1);
+    }
+
+    // Tighten to 3 per window. The existing window already holds 8 requests.
+    client.set_rate_limit(&admin, &3, &60);
+
+    // The client gets the new budget at once, not 8 + 3 and not zero.
+    for _ in 0..3 {
+        client.sync(&app, &0, &1);
+    }
+    assert_eq!(
+        client.try_sync(&app, &0, &1),
+        Err(Ok(ContractError::RateLimitExceeded))
+    );
+}
+
+#[test]
+fn changed_limit_restarts_window_for_every_client() {
+    let (env, id, admin) = setup();
+    let client = MobileApiClient::new(&env, &id);
+    let app = Address::generate(&env);
+    let other = Address::generate(&env);
+    client.register_client(&app, &CURRENT_API_VERSION);
+    client.register_client(&other, &CURRENT_API_VERSION);
+    client.set_rate_limit(&admin, &2, &60);
+
+    client.sync(&app, &0, &1);
+    client.sync(&app, &0, &1);
+    assert_eq!(
+        client.try_sync(&app, &0, &1),
+        Err(Ok(ContractError::RateLimitExceeded))
+    );
+
+    // Any change to the config resets all windows, including ones that were full.
+    client.set_rate_limit(&admin, &2, &60);
+    client.sync(&app, &0, &1);
+    client.sync(&other, &0, &1);
+    assert_eq!(client.sync(&app, &0, &1).changes.len(), 0);
+}
