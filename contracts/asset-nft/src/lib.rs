@@ -12,7 +12,7 @@ mod test;
 
 use shared::{extend_persistent_ttl, require_admin};
 use soroban_sdk::{
-    contract, contracterror, contractclient, contractimpl, contracttype, panic_with_error,
+    contract, contractclient, contracterror, contractimpl, contracttype, panic_with_error,
     symbol_short, token, Address, Env, String, Vec,
 };
 
@@ -53,6 +53,10 @@ pub enum ContractError {
     Paused = 13,
     /// The NFT's asset is pledged as collateral under a lien in the asset registry (issue #1972).
     AssetLocked = 14,
+    /// The listing's expiry has passed; it can no longer be bought.
+    ListingExpired = 15,
+    /// An expiry must be set to a ledger time after the current one.
+    InvalidExpiry = 16,
 }
 
 /// The slice of the asset registry this contract depends on.
@@ -92,6 +96,8 @@ pub struct Listing {
     pub token_id: u64,
     pub seller: Address,
     pub price: i128,
+    /// Ledger timestamp at which the listing stops being buyable. `None` never expires.
+    pub expires_at: Option<u64>,
 }
 
 #[contracttype]
@@ -161,6 +167,40 @@ fn ensure_asset_unlocked(env: &Env, asset_id: u64) {
     if AssetRegistryClient::new(env, &registry).is_asset_locked(&asset_id) {
         panic_with_error!(env, ContractError::AssetLocked);
     }
+}
+
+/// A listing is expired once the ledger time reaches its `expires_at`.
+fn is_expired(env: &Env, listing: &Listing) -> bool {
+    listing
+        .expires_at
+        .is_some_and(|at| env.ledger().timestamp() >= at)
+}
+
+fn create_listing(env: &Env, owner: Address, token_id: u64, price: i128, expires_at: Option<u64>) {
+    ensure_not_paused(env);
+    owner.require_auth();
+    if price <= 0 {
+        panic_with_error!(env, ContractError::InvalidPrice);
+    }
+    let token = load_token(env, token_id);
+    if token.owner != owner {
+        panic_with_error!(env, ContractError::NotTokenOwner);
+    }
+    ensure_asset_unlocked(env, token.asset_id);
+
+    let key = DataKey::Listing(token_id);
+    env.storage().persistent().set(
+        &key,
+        &Listing {
+            token_id,
+            seller: owner.clone(),
+            price,
+            expires_at,
+        },
+    );
+    extend_persistent_ttl(env, key);
+    env.events()
+        .publish((symbol_short!("nft_list"),), (token_id, owner, price));
 }
 
 fn load_token(env: &Env, id: u64) -> AssetToken {
@@ -306,6 +346,7 @@ impl AssetNft {
     }
 
     /// Transfers the NFT and the asset it represents. Fails while the NFT is listed.
+    /// An expired listing no longer counts as active and is cleared by the transfer.
     pub fn transfer(env: Env, from: Address, to: Address, token_id: u64) {
         ensure_not_paused(&env);
         from.require_auth();
@@ -316,8 +357,13 @@ impl AssetNft {
         if from == to {
             panic_with_error!(&env, ContractError::SelfTransfer);
         }
-        if env.storage().persistent().has(&DataKey::Listing(token_id)) {
-            panic_with_error!(&env, ContractError::TokenListed);
+        if let Some(listing) = Self::get_listing(env.clone(), token_id) {
+            if !is_expired(&env, &listing) {
+                panic_with_error!(&env, ContractError::TokenListed);
+            }
+            env.storage()
+                .persistent()
+                .remove(&DataKey::Listing(token_id));
         }
         ensure_asset_unlocked(&env, token.asset_id);
 
@@ -359,31 +405,44 @@ impl AssetNft {
             .publish((symbol_short!("nft_sync"),), (token_id, collateral_score));
     }
 
-    /// Lists an NFT for sale at `price` payment-token units. Owner only.
+    /// Lists an NFT for sale at `price` payment-token units. Owner only. The listing never expires.
     pub fn list_for_sale(env: Env, owner: Address, token_id: u64, price: i128) {
-        ensure_not_paused(&env);
-        owner.require_auth();
-        if price <= 0 {
-            panic_with_error!(&env, ContractError::InvalidPrice);
-        }
-        let token = load_token(&env, token_id);
-        if token.owner != owner {
-            panic_with_error!(&env, ContractError::NotTokenOwner);
-        }
-        ensure_asset_unlocked(&env, token.asset_id);
+        create_listing(&env, owner, token_id, price, None);
+    }
 
-        let key = DataKey::Listing(token_id);
-        env.storage().persistent().set(
-            &key,
-            &Listing {
-                token_id,
-                seller: owner.clone(),
-                price,
-            },
-        );
-        extend_persistent_ttl(&env, key);
-        env.events()
-            .publish((symbol_short!("nft_list"),), (token_id, owner, price));
+    /// Lists an NFT for sale until ledger time `expires_at`, after which `buy` is rejected
+    /// with `ListingExpired`. `expires_at` must be later than the current ledger time (issue #2140).
+    pub fn list_for_sale_with_expiry(
+        env: Env,
+        owner: Address,
+        token_id: u64,
+        price: i128,
+        expires_at: u64,
+    ) {
+        if expires_at <= env.ledger().timestamp() {
+            panic_with_error!(&env, ContractError::InvalidExpiry);
+        }
+        create_listing(&env, owner, token_id, price, Some(expires_at));
+    }
+
+    /// Removes the listings for the given tokens whose expiry has passed. Anyone may call it;
+    /// active listings are left untouched. Returns the number of listings removed (issue #2140).
+    pub fn cleanup_expired_listings(env: Env, token_ids: Vec<u64>) -> u32 {
+        ensure_not_paused(&env);
+        let mut removed = 0u32;
+        for token_id in token_ids.iter() {
+            if let Some(listing) = Self::get_listing(env.clone(), token_id) {
+                if is_expired(&env, &listing) {
+                    env.storage()
+                        .persistent()
+                        .remove(&DataKey::Listing(token_id));
+                    env.events()
+                        .publish((symbol_short!("nft_expd"),), (token_id, listing.seller));
+                    removed += 1;
+                }
+            }
+        }
+        removed
     }
 
     /// Removes an active listing. Owner only.
@@ -409,6 +468,9 @@ impl AssetNft {
         buyer.require_auth();
         let listing = Self::get_listing(env.clone(), token_id)
             .unwrap_or_else(|| panic_with_error!(&env, ContractError::NotListed));
+        if is_expired(&env, &listing) {
+            panic_with_error!(&env, ContractError::ListingExpired);
+        }
         if listing.seller == buyer {
             panic_with_error!(&env, ContractError::CannotBuyOwnToken);
         }
