@@ -170,6 +170,39 @@ fn rate_limit_blocks_then_resets_after_window() {
 }
 
 #[test]
+fn rate_limit_refuses_burst_across_window_boundary() {
+    let (env, id, admin) = setup();
+    let client = MobileApiClient::new(&env, &id);
+    client.set_rate_limit(&admin, &3, &60);
+    let app = Address::generate(&env);
+    client.register_client(&app, &CURRENT_API_VERSION);
+
+    // Use the whole budget at the end of window [0, 60).
+    env.ledger().with_mut(|l| l.timestamp = 50);
+    for _ in 0..3 {
+        client.sync(&app, &0, &1);
+    }
+
+    // The fixed window used to reset at t=60, allowing another full budget.
+    // The previous window still weighs on the estimate, so the burst is refused.
+    env.ledger().with_mut(|l| l.timestamp = 60);
+    assert_eq!(
+        client.try_sync(&app, &0, &1),
+        Err(Ok(ContractError::RateLimitExceeded))
+    );
+
+    // Halfway into the next window half of the earlier burst still counts
+    // (3 * 30 / 60 = 1 after rounding down), so two of the three budgeted calls fit.
+    env.ledger().with_mut(|l| l.timestamp = 90);
+    assert!(client.try_sync(&app, &0, &1).is_ok());
+    assert!(client.try_sync(&app, &0, &1).is_ok());
+    assert_eq!(
+        client.try_sync(&app, &0, &1),
+        Err(Ok(ContractError::RateLimitExceeded))
+    );
+}
+
+#[test]
 fn rate_limit_is_tracked_per_client() {
     let (env, id, admin) = setup();
     let client = MobileApiClient::new(&env, &id);
