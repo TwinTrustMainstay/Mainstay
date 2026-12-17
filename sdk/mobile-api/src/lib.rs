@@ -26,6 +26,13 @@ pub enum MobileApiError {
     RateLimited { retry_after_secs: u64 },
     /// The limiter already tracks `max_clients` clients and none is idle enough to evict.
     ClientLimitReached { max_clients: usize },
+    /// The device's push queue already holds `max_per_device` notifications. The new one was not queued.
+    QueueFull {
+        device: String,
+        max_per_device: usize,
+    },
+    /// A notification with this ID is already queued for the device.
+    DuplicateNotification { id: u64 },
 }
 
 /// Parse `v2` or `2` into a major version number.
@@ -238,10 +245,13 @@ pub struct PushNotification {
     pub body: String,
 }
 
-/// Per-device push queue. Bounded: when a device's queue is full, the oldest entry is dropped.
+/// Per-device push queue. Bounded: when a device's queue is full, `enqueue` returns
+/// [`MobileApiError::QueueFull`] and the new notification is not queued. Each such
+/// rejection is counted, see [`PushQueue::dropped_count`].
 #[derive(Debug)]
 pub struct PushQueue {
     max_per_device: usize,
+    dropped: u64,
     queues: HashMap<String, VecDeque<PushNotification>>,
 }
 
@@ -252,21 +262,42 @@ impl PushQueue {
         assert!(max_per_device > 0, "max_per_device must be > 0");
         Self {
             max_per_device,
+            dropped: 0,
             queues: HashMap::new(),
         }
     }
 
-    /// Queue a notification for `device`. Returns `false` if a notification with the same ID is already queued.
-    pub fn enqueue(&mut self, device: &str, notification: PushNotification) -> bool {
+    /// Queue a notification for `device`.
+    ///
+    /// # Errors
+    /// - [`MobileApiError::DuplicateNotification`] if a notification with the same ID is already queued.
+    /// - [`MobileApiError::QueueFull`] if the device's queue is at capacity. The notification is not queued
+    ///   and [`PushQueue::dropped_count`] is incremented.
+    pub fn enqueue(
+        &mut self,
+        device: &str,
+        notification: PushNotification,
+    ) -> Result<(), MobileApiError> {
         let queue = self.queues.entry(device.to_string()).or_default();
         if queue.iter().any(|n| n.id == notification.id) {
-            return false;
+            return Err(MobileApiError::DuplicateNotification {
+                id: notification.id,
+            });
         }
-        if queue.len() == self.max_per_device {
-            queue.pop_front();
+        if queue.len() >= self.max_per_device {
+            self.dropped += 1;
+            return Err(MobileApiError::QueueFull {
+                device: device.to_string(),
+                max_per_device: self.max_per_device,
+            });
         }
         queue.push_back(notification);
-        true
+        Ok(())
+    }
+
+    /// Total number of notifications rejected because a device queue was full.
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped
     }
 
     /// Notifications still waiting for `device`, oldest first.
@@ -483,15 +514,46 @@ mod tests {
             kind: "alert".into(),
             body: format!("n{id}"),
         };
-        assert!(q.enqueue("dev", n(1)));
-        assert!(!q.enqueue("dev", n(1)), "duplicate id rejected");
-        assert!(q.enqueue("dev", n(2)));
-        assert!(q.enqueue("dev", n(3)), "oldest dropped when full");
+        assert!(q.enqueue("dev", n(1)).is_ok());
+        assert_eq!(
+            q.enqueue("dev", n(1)),
+            Err(MobileApiError::DuplicateNotification { id: 1 })
+        );
+        assert!(q.enqueue("dev", n(2)).is_ok());
+        assert_eq!(
+            q.enqueue("dev", n(3)),
+            Err(MobileApiError::QueueFull {
+                device: "dev".into(),
+                max_per_device: 2
+            }),
+            "new notification rejected when full"
+        );
         let ids: Vec<u64> = q.pending("dev").iter().map(|n| n.id).collect();
-        assert_eq!(ids, vec![2, 3]);
+        assert_eq!(ids, vec![1, 2]);
         assert_eq!(q.ack("dev", &[2]), 1);
         assert_eq!(q.pending("dev").len(), 1);
         assert_eq!(q.ack("unknown", &[1]), 0);
+    }
+
+    #[test]
+    fn push_queue_counts_notifications_rejected_when_full() {
+        let mut q = PushQueue::new(1);
+        let n = |id| PushNotification {
+            id,
+            kind: "alert".into(),
+            body: String::new(),
+        };
+        assert_eq!(q.dropped_count(), 0);
+        assert!(q.enqueue("dev", n(1)).is_ok());
+        assert!(q.enqueue("dev", n(2)).is_err());
+        assert!(q.enqueue("dev", n(3)).is_err());
+        assert_eq!(q.dropped_count(), 2);
+        // Duplicates are not drops.
+        assert!(q.enqueue("dev", n(1)).is_err());
+        assert_eq!(q.dropped_count(), 2);
+        // Other devices have their own capacity.
+        assert!(q.enqueue("other", n(2)).is_ok());
+        assert_eq!(q.dropped_count(), 2);
     }
 
     #[test]
