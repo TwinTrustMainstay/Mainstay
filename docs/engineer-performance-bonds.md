@@ -24,8 +24,10 @@ Contract token, typically native XLM.
 - **Good performance**: `record_performance(good = true)` extends the good-job streak.
 - **Poor performance**: `record_performance(good = false)` resets the streak to zero.
 - **Dispute**: `open_dispute` freezes withdrawals and makes the engineer not bonded.
-  The reason must be non-empty and at most 256 bytes. `resolve_dispute` lifts the freeze
-  without penalty.
+  The reason must be non-empty and at most 256 bytes. The admin also states the amount the
+  dispute claims (`claimed_amount`, positive), stored with the dispute. Slashes linked to the
+  dispute (`slash` with a `dispute_id`) may not push its total above that claim. `resolve_dispute`
+  lifts the freeze without penalty.
 - **Dispute timeout**: a dispute that stays open for `DISPUTE_TIMEOUT_SECS` (30 days) lapses
   when the engineer next calls `withdraw_bond`. Its outcome is recorded as `TimedOut`, and the
   history logs a `DisputeTimedOut` event. A timeout is not a finding that the engineer was

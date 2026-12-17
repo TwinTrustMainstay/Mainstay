@@ -84,6 +84,8 @@ pub enum ContractError {
     ReasonTooLong = 14,
     /// The requested outcome cannot be set by an admin (`Pending` or `TimedOut`).
     InvalidOutcome = 15,
+    /// The slash would push the dispute's linked total above the amount it claims.
+    ClaimExceeded = 16,
 }
 
 /// Outcome recorded when a dispute is resolved.
@@ -143,6 +145,9 @@ pub struct Dispute {
     pub outcome: DisputeOutcome,
     /// Total amount slashed and linked to this dispute.
     pub slashed_total: i128,
+    /// Amount the dispute claims, fixed when it opens. Slashes linked to this dispute may not
+    /// push `slashed_total` above it.
+    pub claimed: i128,
     /// Admin address that opened the dispute.
     pub opened_by: Address,
     /// Human-readable reason for the dispute.
@@ -322,17 +327,22 @@ impl EngineerBond {
     /// Opens a dispute against the engineer and returns its identifier.
     ///
     /// Blocks withdrawal until it is resolved or lapses after [`DISPUTE_TIMEOUT_SECS`]. The
-    /// reason, evidence hash and acting admin are stored with the dispute and emitted. The
-    /// reason must be non-empty and at most [`MAX_REASON_LEN`] bytes. The engineer must already
-    /// have a bond.
+    /// reason, evidence hash, acting admin and `claimed_amount` are stored with the dispute and
+    /// emitted. The reason must be non-empty and at most [`MAX_REASON_LEN`] bytes. The claimed
+    /// amount must be positive; slashes linked to this dispute cannot exceed it. The engineer
+    /// must already have a bond.
     pub fn open_dispute(
         env: Env,
         admin: Address,
         engineer: Address,
         reason: String,
         evidence_hash: BytesN<32>,
+        claimed_amount: i128,
     ) -> u32 {
         require_stored_admin(&env, &admin);
+        if claimed_amount <= 0 {
+            panic_with_error!(&env, ContractError::InvalidAmount);
+        }
         if reason.is_empty() {
             panic_with_error!(&env, ContractError::EmptyReason);
         }
@@ -354,6 +364,7 @@ impl EngineerBond {
                 id: bond.dispute_count,
                 outcome: DisputeOutcome::Pending,
                 slashed_total: 0,
+                claimed: claimed_amount,
                 opened_by: admin.clone(),
                 reason: reason.clone(),
                 evidence_hash: evidence_hash.clone(),
@@ -363,7 +374,7 @@ impl EngineerBond {
 
         env.events().publish(
             (symbol_short!("disp_opn"),),
-            (engineer, bond.dispute_count, admin, reason, evidence_hash),
+            (engineer, bond.dispute_count, admin, reason, evidence_hash, claimed_amount),
         );
         bond.dispute_count
     }
@@ -403,7 +414,8 @@ impl EngineerBond {
     ///
     /// Blocked while a dispute is open; the dispute must be resolved first. When `dispute_id`
     /// is given, the slash is linked to that dispute and added to its `slashed_total`. The
-    /// dispute must exist for this engineer.
+    /// dispute must exist for this engineer, and the linked total may not exceed the dispute's
+    /// `claimed` amount (`ClaimExceeded`).
     pub fn slash(
         env: Env,
         admin: Address,
@@ -424,6 +436,9 @@ impl EngineerBond {
         }
         if let Some(id) = dispute_id {
             let mut dispute = load_dispute(&env, &engineer, id);
+            if dispute.slashed_total + amount > dispute.claimed {
+                panic_with_error!(&env, ContractError::ClaimExceeded);
+            }
             dispute.slashed_total += amount;
             save_dispute(&env, &engineer, &dispute);
         }

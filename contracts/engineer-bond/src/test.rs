@@ -59,12 +59,16 @@ fn test_evidence(env: &Env) -> BytesN<32> {
     BytesN::from_array(env, &[7u8; 32])
 }
 
+/// Amount claimed by the dispute helpers below. Linked slashes in tests stay within it.
+const TEST_CLAIM: i128 = 200;
+
 fn open_test_dispute(ctx: &Ctx, eng: &Address) -> u32 {
     ctx.client.open_dispute(
         &ctx.admin,
         eng,
         &test_reason(ctx.env),
         &test_evidence(ctx.env),
+        &TEST_CLAIM,
     )
 }
 
@@ -429,7 +433,7 @@ fn run_random_sequence(seed: u64, steps: u32) {
                 let _ = ctx.client.try_record_performance(&ctx.admin, eng, &good);
             }
             4 => {
-                let _ = ctx.client.try_open_dispute(&ctx.admin, eng, &String::from_str(&env, "random"), &BytesN::from_array(&env, &[1u8; 32]));
+                let _ = ctx.client.try_open_dispute(&ctx.admin, eng, &String::from_str(&env, "random"), &BytesN::from_array(&env, &[1u8; 32]), &TEST_CLAIM);
             }
             _ => {
                 let outcome = if rng.below(2) == 0 {
@@ -624,7 +628,7 @@ fn open_dispute_rejects_engineer_without_bond() {
     let eng = Address::generate(&env);
     assert!(ctx
         .client
-        .try_open_dispute(&ctx.admin, &eng, &test_reason(&env), &test_evidence(&env))
+        .try_open_dispute(&ctx.admin, &eng, &test_reason(&env), &test_evidence(&env), &TEST_CLAIM)
         .is_err());
     let exists = env.as_contract(&ctx.contract_id, || {
         env.storage()
@@ -644,7 +648,7 @@ fn open_dispute_stores_reason_evidence_and_actor() {
     let evidence = BytesN::from_array(&env, &[9u8; 32]);
     let id = ctx
         .client
-        .open_dispute(&ctx.admin, &eng, &reason, &evidence);
+        .open_dispute(&ctx.admin, &eng, &reason, &evidence, &TEST_CLAIM);
 
     let record = ctx.client.get_dispute(&eng, &id);
     assert_eq!(record.opened_by, ctx.admin);
@@ -672,7 +676,7 @@ fn dispute_record_survives_resolution() {
     let evidence = BytesN::from_array(&env, &[3u8; 32]);
     let id = ctx
         .client
-        .open_dispute(&ctx.admin, &eng, &reason, &evidence);
+        .open_dispute(&ctx.admin, &eng, &reason, &evidence, &TEST_CLAIM);
     ctx.client
         .resolve_dispute(&ctx.admin, &eng, &DisputeOutcome::Upheld);
 
@@ -694,6 +698,7 @@ fn open_dispute_rejects_empty_reason() {
         &eng,
         &String::from_str(&env, ""),
         &test_evidence(&env),
+        &TEST_CLAIM,
     );
 }
 
@@ -706,7 +711,7 @@ fn open_dispute_accepts_reason_at_max_length() {
     let reason = String::from_str(&env, &"r".repeat(MAX_REASON_LEN as usize));
     let id = ctx
         .client
-        .open_dispute(&ctx.admin, &eng, &reason, &test_evidence(&env));
+        .open_dispute(&ctx.admin, &eng, &reason, &test_evidence(&env), &TEST_CLAIM);
 
     assert_eq!(ctx.client.get_dispute(&eng, &id).reason, reason);
 }
@@ -723,6 +728,7 @@ fn open_dispute_rejects_reason_over_max_length() {
         &eng,
         &String::from_str(&env, &"r".repeat(MAX_REASON_LEN as usize + 1)),
         &test_evidence(&env),
+        &TEST_CLAIM,
     );
 }
 
@@ -813,4 +819,95 @@ fn resolve_dispute_rejects_pending_outcome() {
     open_test_dispute(&ctx, &eng);
     ctx.client
         .resolve_dispute(&ctx.admin, &eng, &DisputeOutcome::Pending);
+}
+
+#[test]
+fn open_dispute_stores_claimed_amount() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    let id = open_test_dispute(&ctx, &eng);
+    assert_eq!(ctx.client.get_dispute(&eng, &id).claimed, TEST_CLAIM);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #4)")]
+fn open_dispute_rejects_non_positive_claim() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    ctx.client.open_dispute(
+        &ctx.admin,
+        &eng,
+        &test_reason(&env),
+        &test_evidence(&env),
+        &0,
+    );
+}
+
+#[test]
+fn linked_slashes_may_sum_exactly_to_claim() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    let id = open_test_dispute(&ctx, &eng);
+    ctx.client
+        .resolve_dispute(&ctx.admin, &eng, &DisputeOutcome::Upheld);
+
+    ctx.client.slash(&ctx.admin, &eng, &120, &Some(id));
+    ctx.client.slash(&ctx.admin, &eng, &80, &Some(id));
+
+    assert_eq!(ctx.client.get_dispute(&eng, &id).slashed_total, TEST_CLAIM);
+    assert_eq!(ctx.client.get_bond(&eng).staked, 300);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #16)")]
+fn slash_linked_past_claim_is_rejected() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    let id = open_test_dispute(&ctx, &eng);
+    ctx.client
+        .resolve_dispute(&ctx.admin, &eng, &DisputeOutcome::Upheld);
+
+    ctx.client.slash(&ctx.admin, &eng, &120, &Some(id));
+    // 120 + 81 exceeds the 200 claimed.
+    ctx.client.slash(&ctx.admin, &eng, &81, &Some(id));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #16)")]
+fn single_slash_larger_than_claim_is_rejected() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    let id = open_test_dispute(&ctx, &eng);
+    ctx.client
+        .resolve_dispute(&ctx.admin, &eng, &DisputeOutcome::Upheld);
+
+    // Even though the bond holds 500, one dispute cannot claim more than it was opened for.
+    ctx.client.slash(&ctx.admin, &eng, &201, &Some(id));
+}
+
+#[test]
+fn unlinked_slash_is_not_limited_by_any_claim() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    let id = open_test_dispute(&ctx, &eng);
+    ctx.client
+        .resolve_dispute(&ctx.admin, &eng, &DisputeOutcome::Upheld);
+
+    ctx.client.slash(&ctx.admin, &eng, &200, &Some(id));
+    // Slashes without a dispute link are not part of any claim.
+    ctx.client.slash(&ctx.admin, &eng, &250, &None);
+    assert_eq!(ctx.client.get_bond(&eng).slashed_total, 450);
+    assert_eq!(ctx.client.get_dispute(&eng, &id).slashed_total, 200);
 }

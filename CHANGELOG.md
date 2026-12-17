@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Engineer bonds (#2128-#2131)
 - `engineer-bond`: a slashed engineer may withdraw without reaching `RECOVERY_STREAK` once `SLASH_EXIT_SECS` (180 days) has passed since the most recent slash, so an admin key loss cannot lock the stake forever (closes [#2128](https://github.com/TwinTrustMainstay/Mainstay/issues/2128))
 - `engineer-bond`: a dispute that lapses after `DISPUTE_TIMEOUT_SECS` is recorded with outcome `TimedOut` and a `DisputeTimedOut` history event. It no longer emits `DisputeResolved`. `resolve_dispute` rejects `Pending` and `TimedOut` (`InvalidOutcome`) (closes [#2129](https://github.com/TwinTrustMainstay/Mainstay/issues/2129))
+- `engineer-bond`: `open_dispute` takes a positive `claimed_amount`, stored on the dispute. `slash` with a `dispute_id` is rejected with `ClaimExceeded` when the linked total would exceed the claim. Breaking change to the `open_dispute` signature (closes [#2130](https://github.com/TwinTrustMainstay/Mainstay/issues/2130))
 
 ### Bridge and Marketplace contracts
 - Added the `bridge` contract (`contracts/bridge`): chain registration and per-chain transfer/address constraints, token allowlists, outbound token locking with destination nonces, M-of-N relayer-attested inbound releases with confirmation and replay checks, rolling outflow limits, and hash-time-locked atomic swaps (`create_swap`, `claim_swap`, and `refund_swap`).
