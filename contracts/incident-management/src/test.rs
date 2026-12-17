@@ -1,10 +1,10 @@
 #![cfg(test)]
 
 use crate::{DataKey, IncidentManagement, IncidentManagementClient, Severity, Status};
-use soroban_sdk::testutils::storage::Instance as _;
+use soroban_sdk::testutils::storage::{Instance as _, Persistent as _};
 use soroban_sdk::{
-    symbol_short, testutils::Address as _, testutils::Events, vec, Address, Env, IntoVal, String,
-    TryFromVal,
+    symbol_short, testutils::Address as _, testutils::Events, testutils::Ledger, vec, Address, Env,
+    IntoVal, String, TryFromVal,
 };
 
 fn setup(env: &Env) -> (IncidentManagementClient<'_>, Address) {
@@ -282,4 +282,38 @@ fn ids_are_never_reused_when_the_counter_is_lost() {
 
     // Opening again would reuse id 1 and overwrite the existing incident. It must be refused.
     open(&env, &client, Severity::Sev1);
+}
+#[test]
+fn incident_and_action_item_entries_have_extended_ttl() {
+    let env = Env::default();
+    let (client, admin) = setup(&env);
+    let id = open(&env, &client, Severity::Sev3);
+    let owner = Address::generate(&env);
+    client.add_action_item(&admin, &id, &String::from_str(&env, "Add alert"), &owner);
+
+    env.as_contract(&client.address, || {
+        let incident_ttl = env.storage().persistent().get_ttl(&DataKey::Incident(id));
+        let items_ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::ActionItems(id));
+        assert!(incident_ttl >= shared::TTL_THRESHOLD);
+        assert!(items_ttl >= shared::TTL_THRESHOLD);
+    });
+}
+
+#[test]
+fn incident_records_survive_ledger_advance_past_default_ttl() {
+    let env = Env::default();
+    let (client, admin) = setup(&env);
+    let id = open(&env, &client, Severity::Sev2);
+    let owner = Address::generate(&env);
+    client.add_action_item(&admin, &id, &String::from_str(&env, "Add alert"), &owner);
+
+    // Advance past the default persistent TTL, which is much shorter than the extended one.
+    env.ledger()
+        .with_mut(|li| li.sequence_number += shared::TTL_THRESHOLD);
+
+    assert_eq!(client.get_incident(&id).severity, Severity::Sev2);
+    assert_eq!(client.get_action_items(&id).len(), 1);
 }
