@@ -189,6 +189,19 @@ fn validate_metadata(env: &Env, uri: &String, collateral_score: u32) {
     }
 }
 
+/// Creator royalty on a sale at `price`, in payment-token units: `price * bps / 10_000`,
+/// rounded **up** to the next unit (issue #2138). A royalty-bearing sale therefore never pays
+/// the creator zero, and the royalty cannot exceed `price` because `bps <= 10_000`.
+fn royalty_for(env: &Env, price: i128, bps: u32) -> i128 {
+    let product = price
+        .checked_mul(bps as i128)
+        .unwrap_or_else(|| panic_with_error!(env, ContractError::InvalidPrice));
+    product
+        .checked_add(9_999)
+        .unwrap_or_else(|| panic_with_error!(env, ContractError::InvalidPrice))
+        / 10_000
+}
+
 fn load_token(env: &Env, id: u64) -> AssetToken {
     env.storage()
         .persistent()
@@ -437,7 +450,9 @@ impl AssetNft {
     }
 
     /// Buys a listed NFT. The seller receives the price less any creator royalty, which goes
-    /// to the original minter. Ownership transfers to the buyer.
+    /// to the original minter. The royalty is the token's own rate applied to the price,
+    /// rounded up to the next payment-token unit (see `royalty_for`). Ownership transfers to
+    /// the buyer.
     pub fn buy(env: Env, buyer: Address, token_id: u64) {
         ensure_not_paused(&env);
         buyer.require_auth();
@@ -463,11 +478,7 @@ impl AssetNft {
             .unwrap_or_else(|| panic_with_error!(&env, ContractError::TokenNotFound));
         // The creator only earns a royalty on resales; a creator selling their own NFT is paid in full.
         let royalty = if creator != listing.seller && token.royalty_bps > 0 {
-            listing
-                .price
-                .checked_mul(token.royalty_bps as i128)
-                .unwrap_or_else(|| panic_with_error!(&env, ContractError::InvalidPrice))
-                / 10_000
+            royalty_for(&env, listing.price, token.royalty_bps)
         } else {
             0
         };

@@ -638,3 +638,60 @@ fn token_minted_after_rate_change_uses_new_rate() {
     assert_eq!(ctx.payments.balance(&creator), 100);
     assert_eq!(ctx.payments.balance(&reseller), 400);
 }
+
+#[test]
+fn small_resale_royalty_rounds_up_instead_of_truncating_to_zero() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let creator = Address::generate(&env);
+    let reseller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    ctx.payment_minter.mint(&buyer, &1_000);
+    ctx.client.set_royalty_bps(&ctx.admin, &1_000);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &creator, &uri(&env));
+    ctx.client.transfer(&creator, &reseller, &token_id);
+
+    // 10% of 5 is 0.5, which rounds up to 1 rather than truncating to 0.
+    ctx.client.list_for_sale(&reseller, &token_id, &5);
+    ctx.client.buy(&buyer, &token_id);
+    assert_eq!(ctx.payments.balance(&creator), 1);
+    assert_eq!(ctx.payments.balance(&reseller), 4);
+}
+
+#[test]
+fn resale_royalty_rounds_up_on_fractional_amounts() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let creator = Address::generate(&env);
+    let reseller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    ctx.payment_minter.mint(&buyer, &1_000);
+    ctx.client.set_royalty_bps(&ctx.admin, &1_000);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &creator, &uri(&env));
+    ctx.client.transfer(&creator, &reseller, &token_id);
+
+    // 10% of 15 is 1.5, which rounds up to 2.
+    ctx.client.list_for_sale(&reseller, &token_id, &15);
+    ctx.client.buy(&buyer, &token_id);
+    assert_eq!(ctx.payments.balance(&creator), 2);
+    assert_eq!(ctx.payments.balance(&reseller), 13);
+}
+
+#[test]
+fn exact_royalty_is_not_rounded() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let creator = Address::generate(&env);
+    let reseller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    ctx.payment_minter.mint(&buyer, &1_000);
+    ctx.client.set_royalty_bps(&ctx.admin, &1_000);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &creator, &uri(&env));
+    ctx.client.transfer(&creator, &reseller, &token_id);
+
+    // 10% of 200 is exactly 20.
+    ctx.client.list_for_sale(&reseller, &token_id, &200);
+    ctx.client.buy(&buyer, &token_id);
+    assert_eq!(ctx.payments.balance(&creator), 20);
+    assert_eq!(ctx.payments.balance(&reseller), 180);
+}

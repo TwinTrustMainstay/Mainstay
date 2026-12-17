@@ -14,6 +14,12 @@ Tracking issue: #1736. Contract: `contracts/asset-nft`.
   it. A listed NFT cannot be transferred until delisted, so a sale can't race a transfer.
 - **Sales.** `buy` pays the seller and transfers the NFT in one call. Owners cannot buy their own
   listing.
+- **Royalties (issues #2137, #2138).** The creator (original minter) earns a royalty on resales,
+  not on their own sales. The rate is set by `set_royalty_bps` and copied into each token at
+  mint, so a later rate change does not affect tokens already minted. The royalty is
+  `price * royalty_bps / 10_000`, rounded **up** to the next payment-token unit. A royalty-bearing
+  resale therefore never pays the creator zero, and the royalty never exceeds the price. For
+  example, 10% of 5 is 1, and 10% of 15 is 2. The seller receives the price minus the royalty.
 - **Liens (issue #1972).** Each NFT maps to exactly one registry asset (`AssetToken::asset_id`,
   the same id as `get_token_for_asset`). `list_for_sale`, `buy` and `transfer` call the asset
   registry's read-only `is_asset_locked` and fail with `AssetLocked` (error #12) while the asset
