@@ -34,7 +34,9 @@ pub const MAX_VOTES_PER_PROPOSAL: u32 = 500;
 /// Maximum proposal title length in bytes.
 pub const MAX_TITLE_LEN: u32 = 128;
 /// Maximum proposals an address may have open for voting at once. A slot frees
-/// when the proposal is finalized. Bounds spam in persistent storage (issue #1952).
+/// when the proposal is finalized, either by `finalize_proposal` or by the
+/// proposer's next `create_proposal` once the voting period has ended (issue #2112).
+/// Bounds spam in persistent storage (issue #1952).
 pub const MAX_ACTIVE_PROPOSALS_PER_ADDRESS: u32 = 5;
 const BPS: u64 = 10_000;
 
@@ -220,7 +222,7 @@ enum DataKey {
     Treasury,
     NextProposalId,
     Proposal(u64),
-    /// Number of the holder's proposals that have not yet been finalized.
+    /// Ids of the holder's proposals that have not yet been finalized.
     ActiveProposals(Address),
     Votes(u64),
     Voted(u64, Address),
@@ -339,6 +341,43 @@ fn set_balance(env: &Env, holder: &Address, amount: u64) {
             .persistent()
             .extend_ttl(&key, shared::TTL_THRESHOLD, shared::TTL_TARGET);
     }
+}
+
+/// Ids of a proposer's proposals that have not yet been finalized.
+fn load_open_proposals(env: &Env, proposer: &Address) -> Vec<u64> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::ActiveProposals(proposer.clone()))
+        .unwrap_or_else(|| Vec::new(env))
+}
+
+fn store_open_proposals(env: &Env, proposer: &Address, open: &Vec<u64>) {
+    let key = DataKey::ActiveProposals(proposer.clone());
+    if open.is_empty() {
+        env.storage().persistent().remove(&key);
+    } else {
+        env.storage().persistent().set(&key, open);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, shared::TTL_THRESHOLD, shared::TTL_TARGET);
+    }
+}
+
+/// Records the outcome of a proposal whose voting period has ended and emits the
+/// finalize event. The caller updates the proposer's open-proposal list.
+fn finalize_outcome(env: &Env, proposal: &mut Proposal, config: &GovernanceConfig) -> ProposalStatus {
+    proposal.status = outcome(
+        proposal.votes_for,
+        proposal.votes_against,
+        proposal.total_shares_snapshot,
+        config.quorum_bps,
+        config.approval_threshold_bps,
+    );
+    proposal.finalized_at = env.ledger().timestamp();
+    store_proposal(env, proposal);
+    env.events()
+        .publish((FINALIZE_TOPIC, proposal.id), (proposal.status,));
+    proposal.status
 }
 
 fn total_shares(env: &Env) -> u64 {
@@ -495,17 +534,21 @@ impl Governance {
             ProposalKind::Parameter(name, value) => validate_parameter(&env, name, *value),
             _ => {}
         }
-        let active_key = DataKey::ActiveProposals(proposer.clone());
-        let active: u32 = env.storage().persistent().get(&active_key).unwrap_or(0);
-        if active >= MAX_ACTIVE_PROPOSALS_PER_ADDRESS {
+        // Finalize the proposer's proposals whose voting period has ended, so their
+        // slots are freed before the cap is checked (issue #2112).
+        let now = env.ledger().timestamp();
+        let mut still_open: Vec<u64> = Vec::new(&env);
+        for open_id in load_open_proposals(&env, &proposer).iter() {
+            let mut open_proposal = load_proposal(&env, open_id);
+            if now >= open_proposal.voting_ends_at {
+                finalize_outcome(&env, &mut open_proposal, &config);
+            } else {
+                still_open.push_back(open_id);
+            }
+        }
+        if still_open.len() >= MAX_ACTIVE_PROPOSALS_PER_ADDRESS {
             panic_with_error!(&env, ContractError::ProposalLimitReached);
         }
-        env.storage().persistent().set(&active_key, &(active + 1));
-        env.storage().persistent().extend_ttl(
-            &active_key,
-            shared::TTL_THRESHOLD,
-            shared::TTL_TARGET,
-        );
 
         let id: u64 = env
             .storage()
@@ -516,7 +559,8 @@ impl Governance {
             .instance()
             .set(&DataKey::NextProposalId, &(id + 1));
 
-        let now = env.ledger().timestamp();
+        still_open.push_back(id);
+        store_open_proposals(&env, &proposer, &still_open);
         let snapshot_seq: u64 = env
             .storage()
             .instance()
@@ -635,23 +679,16 @@ impl Governance {
             panic_with_error!(&env, ContractError::VotingStillOpen);
         }
         let config = load_config(&env);
-        proposal.status = outcome(
-            proposal.votes_for,
-            proposal.votes_against,
-            proposal.total_shares_snapshot,
-            config.quorum_bps,
-            config.approval_threshold_bps,
-        );
-        proposal.finalized_at = env.ledger().timestamp();
-        store_proposal(&env, &proposal);
-        let active_key = DataKey::ActiveProposals(proposal.proposer.clone());
-        let active: u32 = env.storage().persistent().get(&active_key).unwrap_or(0);
-        env.storage()
-            .persistent()
-            .set(&active_key, &active.saturating_sub(1));
-        env.events()
-            .publish((FINALIZE_TOPIC, proposal_id), (proposal.status,));
-        proposal.status
+        let status = finalize_outcome(&env, &mut proposal, &config);
+        let proposer = proposal.proposer.clone();
+        let mut remaining: Vec<u64> = Vec::new(&env);
+        for open_id in load_open_proposals(&env, &proposer).iter() {
+            if open_id != proposal_id {
+                remaining.push_back(open_id);
+            }
+        }
+        store_open_proposals(&env, &proposer, &remaining);
+        status
     }
 
     /// Apply a passed proposal. Callable by anyone, once.

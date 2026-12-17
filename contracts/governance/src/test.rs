@@ -147,16 +147,103 @@ fn active_proposals_per_address_are_capped() {
     ctx.client
         .create_proposal(&other, &title(&env), &param_kind(1));
 
-    // Finalizing one of the proposer's proposals frees a slot.
-    at(&env, T0 + PERIOD);
-    ctx.client.finalize_proposal(&ids.get(0).unwrap());
-    ctx.client
-        .create_proposal(&proposer, &title(&env), &param_kind(1));
+    // While voting is still open, the cap holds. Finalizing one of the
+    // proposer's proposals after its period ends frees a slot.
+    at(&env, T0 + PERIOD - 1);
     assert_eq!(
         ctx.client
             .try_create_proposal(&proposer, &title(&env), &param_kind(1)),
         Err(Ok(contract_err(ContractError::ProposalLimitReached)))
     );
+    at(&env, T0 + PERIOD);
+    ctx.client.finalize_proposal(&ids.get(0).unwrap());
+    ctx.client
+        .create_proposal(&proposer, &title(&env), &param_kind(1));
+    // The create above also finalized the other ended proposals, so the cap is
+    // again available for a full set of new proposals.
+    for _ in 1..MAX_ACTIVE_PROPOSALS_PER_ADDRESS {
+        ctx.client
+            .create_proposal(&proposer, &title(&env), &param_kind(1));
+    }
+    assert_eq!(
+        ctx.client
+            .try_create_proposal(&proposer, &title(&env), &param_kind(1)),
+        Err(Ok(contract_err(ContractError::ProposalLimitReached)))
+    );
+}
+
+#[test]
+fn ended_proposals_are_finalized_by_the_proposers_next_create() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let proposer = holder(&ctx, 50);
+
+    let mut ids = Vec::new(&env);
+    for _ in 0..MAX_ACTIVE_PROPOSALS_PER_ADDRESS {
+        ids.push_back(
+            ctx.client
+                .create_proposal(&proposer, &title(&env), &param_kind(1)),
+        );
+    }
+    // Every proposal has ended, and none has been finalized by anyone.
+    at(&env, T0 + PERIOD);
+    for id in ids.iter() {
+        assert_eq!(ctx.client.get_proposal(&id).status, ProposalStatus::Active);
+    }
+
+    // The next create finalizes all of them and is not blocked by the cap.
+    let fresh = ctx
+        .client
+        .create_proposal(&proposer, &title(&env), &param_kind(1));
+    for id in ids.iter() {
+        let finalized = ctx.client.get_proposal(&id);
+        assert_eq!(finalized.status, ProposalStatus::NoQuorum);
+        assert_eq!(finalized.finalized_at, T0 + PERIOD);
+    }
+    assert_eq!(ctx.client.get_proposal(&fresh).status, ProposalStatus::Active);
+
+    // Only the new proposal occupies a slot, so the proposer can fill the cap again.
+    for _ in 1..MAX_ACTIVE_PROPOSALS_PER_ADDRESS {
+        ctx.client
+            .create_proposal(&proposer, &title(&env), &param_kind(1));
+    }
+    assert_eq!(
+        ctx.client
+            .try_create_proposal(&proposer, &title(&env), &param_kind(1)),
+        Err(Ok(contract_err(ContractError::ProposalLimitReached)))
+    );
+}
+
+#[test]
+fn finalizing_a_proposal_twice_does_not_double_count_slots() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let proposer = holder(&ctx, 50);
+    let first = ctx
+        .client
+        .create_proposal(&proposer, &title(&env), &param_kind(1));
+    let second = ctx
+        .client
+        .create_proposal(&proposer, &title(&env), &param_kind(1));
+
+    at(&env, T0 + PERIOD);
+    ctx.client.finalize_proposal(&first);
+    assert_eq!(
+        ctx.client.try_finalize_proposal(&first),
+        Err(Ok(contract_err(ContractError::AlreadyFinalized)))
+    );
+    // Only `second` is still open. The next create finalizes it, so the full cap
+    // of five is available again.
+    for _ in 0..MAX_ACTIVE_PROPOSALS_PER_ADDRESS {
+        ctx.client
+            .create_proposal(&proposer, &title(&env), &param_kind(1));
+    }
+    assert_eq!(
+        ctx.client
+            .try_create_proposal(&proposer, &title(&env), &param_kind(1)),
+        Err(Ok(contract_err(ContractError::ProposalLimitReached)))
+    );
+    assert_eq!(ctx.client.get_proposal(&second).status, ProposalStatus::NoQuorum);
 }
 
 #[test]
