@@ -273,6 +273,11 @@ pub struct ServiceConfig {
     pub cooldown_ms: u64,
     pub rate_capacity: u32,
     pub rate_per_second: u32,
+    /// Longest time one attempt may take, in milliseconds. `None` sets no limit.
+    pub attempt_timeout_ms: Option<u64>,
+    /// Total time budget for one call, in milliseconds, covering every attempt
+    /// and every backoff. `None` sets no limit.
+    pub deadline_ms: Option<u64>,
 }
 
 /// Identifies a span so that a nested call can join its caller's trace.
@@ -291,6 +296,8 @@ pub enum SpanOutcome {
     CircuitOpen,
     /// Not sent. The rate limit was exceeded.
     RateLimited,
+    /// The attempt ran longer than `attempt_timeout_ms`.
+    TimedOut,
 }
 
 /// One attempt, or one rejected call, recorded for distributed tracing.
@@ -322,6 +329,22 @@ pub enum CallError<E> {
     },
     /// The service ran and returned an error, after any retries.
     Failed(E),
+    /// An attempt ran longer than `attempt_timeout_ms`. It is not retried,
+    /// because a timed-out call may still have taken effect.
+    TimedOut {
+        service: String,
+        attempt: u32,
+    },
+    /// The overall `deadline_ms` budget would be exceeded by another attempt,
+    /// so the call stopped without making one.
+    DeadlineExceeded {
+        service: String,
+    },
+}
+
+/// True when waiting `delay_ms` after `spent_ms` would reach the deadline.
+fn exhausts_deadline(deadline_ms: Option<u64>, spent_ms: u64, delay_ms: u64) -> bool {
+    deadline_ms.is_some_and(|limit| spent_ms.saturating_add(delay_ms) >= limit)
 }
 
 #[derive(Debug, Default)]
@@ -446,6 +469,12 @@ impl ServiceMesh {
             });
         }
         let invalid = |reason| ResilienceError::InvalidConfig { reason };
+        if config.attempt_timeout_ms == Some(0) {
+            return Err(invalid("attempt_timeout_ms must be greater than 0"));
+        }
+        if config.deadline_ms == Some(0) {
+            return Err(invalid("deadline_ms must be greater than 0"));
+        }
         let state = ServiceState {
             breaker: CircuitBreaker::new(config.failure_threshold, config.cooldown_ms)
                 .map_err(invalid)?,
@@ -483,6 +512,14 @@ impl ServiceMesh {
     /// The rate limit and circuit are checked once up front. Each attempt is
     /// then recorded in the breaker, and a retry happens only if `is_retryable`
     /// accepts the error. If the circuit opens during a retry, the call stops.
+    ///
+    /// Timeouts are checked against `clock`, after `op` returns. This method
+    /// cannot interrupt a closure that never returns. For calls that may hang,
+    /// use `call_async` (feature `async`), which can cancel a pending attempt.
+    /// An attempt that runs past `attempt_timeout_ms` is reported as
+    /// [`CallError::TimedOut`] even if it returned `Ok`, and its value is
+    /// discarded. A timeout is never retried. `deadline_ms` stops the call
+    /// before a retry or backoff that would cross the budget.
     ///
     /// `clock` returns the current time in milliseconds. `sleep` is given each
     /// backoff delay. `parent` joins this call to a caller's trace. Without it,
@@ -525,15 +562,15 @@ impl ServiceMesh {
             },
         };
 
-        let now = clock();
-        if !state.bucket.try_acquire(now) {
-            spans.push(trace.span(ids, service, 0, SpanOutcome::RateLimited, now, now));
+        let started = clock();
+        if !state.bucket.try_acquire(started) {
+            spans.push(trace.span(ids, service, 0, SpanOutcome::RateLimited, started, started));
             return Err(CallError::RateLimited {
                 service: service.to_string(),
             });
         }
-        if !state.breaker.allow(now) {
-            spans.push(trace.span(ids, service, 0, SpanOutcome::CircuitOpen, now, now));
+        if !state.breaker.allow(started) {
+            spans.push(trace.span(ids, service, 0, SpanOutcome::CircuitOpen, started, started));
             return Err(CallError::CircuitOpen {
                 service: service.to_string(),
             });
@@ -542,15 +579,34 @@ impl ServiceMesh {
         let mut attempt: u32 = 1;
         loop {
             let start = clock();
-            match op(attempt) {
+            let result = op(attempt);
+            let end = clock();
+
+            if let Some(limit) = config.attempt_timeout_ms {
+                if end.saturating_sub(start) > limit {
+                    state.breaker.record_failure(end);
+                    spans.push(trace.span(
+                        ids,
+                        service,
+                        attempt,
+                        SpanOutcome::TimedOut,
+                        start,
+                        end,
+                    ));
+                    return Err(CallError::TimedOut {
+                        service: service.to_string(),
+                        attempt,
+                    });
+                }
+            }
+
+            match result {
                 Ok(value) => {
-                    let end = clock();
                     state.breaker.record_success();
                     spans.push(trace.span(ids, service, attempt, SpanOutcome::Success, start, end));
                     return Ok(value);
                 }
                 Err(err) => {
-                    let end = clock();
                     state.breaker.record_failure(end);
                     spans.push(trace.span(ids, service, attempt, SpanOutcome::Failure, start, end));
 
@@ -558,8 +614,21 @@ impl ServiceMesh {
                         return Err(CallError::Failed(err));
                     }
 
-                    sleep(config.retry.backoff_ms(attempt - 1));
+                    let delay = config.retry.backoff_ms(attempt - 1);
+                    let spent = end.saturating_sub(started);
+                    if exhausts_deadline(config.deadline_ms, spent, delay) {
+                        return Err(CallError::DeadlineExceeded {
+                            service: service.to_string(),
+                        });
+                    }
+
+                    sleep(delay);
                     let resume = clock();
+                    if exhausts_deadline(config.deadline_ms, resume.saturating_sub(started), 0) {
+                        return Err(CallError::DeadlineExceeded {
+                            service: service.to_string(),
+                        });
+                    }
                     if !state.breaker.allow(resume) {
                         spans.push(trace.span(
                             ids,
@@ -625,6 +694,8 @@ mod tests {
             cooldown_ms: 500,
             rate_capacity: 10,
             rate_per_second: 10,
+            attempt_timeout_ms: None,
+            deadline_ms: None,
         }
     }
 
@@ -1033,5 +1104,221 @@ mod tests {
         let mesh = ServiceMesh::default();
         assert_eq!(mesh.status().span_capacity, DEFAULT_SPAN_CAPACITY);
         assert_eq!(mesh.status().dropped_spans, 0);
+    }
+
+    #[test]
+    fn slow_attempt_is_reported_as_timed_out_and_not_retried() {
+        let mut mesh = ServiceMesh::new();
+        let limited = ServiceConfig {
+            attempt_timeout_ms: Some(100),
+            ..config()
+        };
+        mesh.register("lifecycle", limited, 0).unwrap();
+        let now = Cell::new(0u64);
+        let clock = || now.get();
+        let mut calls = 0;
+        let result: Result<(), CallError<&str>> = mesh.call(
+            "lifecycle",
+            None,
+            &clock,
+            &mut |_| {},
+            |_| {
+                calls += 1;
+                now.set(now.get() + 500);
+                Err("busy")
+            },
+            |_| true,
+        );
+        assert_eq!(
+            result,
+            Err(CallError::TimedOut {
+                service: "lifecycle".into(),
+                attempt: 1,
+            })
+        );
+        assert_eq!(calls, 1, "a timed-out attempt must not be retried");
+        let spans = mesh.take_spans();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].outcome, SpanOutcome::TimedOut);
+    }
+
+    #[test]
+    fn attempt_that_overruns_is_discarded_even_if_it_returned_ok() {
+        let mut mesh = ServiceMesh::new();
+        let limited = ServiceConfig {
+            attempt_timeout_ms: Some(100),
+            ..config()
+        };
+        mesh.register("svc", limited, 0).unwrap();
+        let now = Cell::new(0u64);
+        let clock = || now.get();
+        let result: Result<u32, CallError<()>> = mesh.call(
+            "svc",
+            None,
+            &clock,
+            &mut |_| {},
+            |_| {
+                now.set(now.get() + 101);
+                Ok(7)
+            },
+            |_| false,
+        );
+        assert!(matches!(
+            result,
+            Err(CallError::TimedOut { attempt: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn attempt_within_timeout_succeeds() {
+        let mut mesh = ServiceMesh::new();
+        let limited = ServiceConfig {
+            attempt_timeout_ms: Some(100),
+            ..config()
+        };
+        mesh.register("svc", limited, 0).unwrap();
+        let now = Cell::new(0u64);
+        let clock = || now.get();
+        let result: Result<u32, CallError<()>> = mesh.call(
+            "svc",
+            None,
+            &clock,
+            &mut |_| {},
+            |_| {
+                now.set(now.get() + 100);
+                Ok(7)
+            },
+            |_| false,
+        );
+        assert_eq!(result, Ok(7));
+    }
+
+    #[test]
+    fn deadline_stops_retries_before_the_budget_is_crossed() {
+        let mut mesh = ServiceMesh::new();
+        // Backoff is 100 ms, then 200 ms. With a 250 ms budget, the second
+        // retry would wait until 300 ms, so it must not start.
+        let budgeted = ServiceConfig {
+            retry: RetryPolicy::new(5, 100, 1_000).unwrap(),
+            deadline_ms: Some(250),
+            ..config()
+        };
+        mesh.register("svc", budgeted, 0).unwrap();
+        let now = Cell::new(0u64);
+        let clock = || now.get();
+        let mut calls = 0;
+        let mut sleeps = Vec::new();
+        let result: Result<(), CallError<&str>> = mesh.call(
+            "svc",
+            None,
+            &clock,
+            &mut |ms| {
+                sleeps.push(ms);
+                now.set(now.get() + ms);
+            },
+            |_| {
+                calls += 1;
+                Err("busy")
+            },
+            |_| true,
+        );
+        assert_eq!(
+            result,
+            Err(CallError::DeadlineExceeded {
+                service: "svc".into()
+            })
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(
+            sleeps,
+            vec![100],
+            "no backoff that would cross the deadline"
+        );
+    }
+
+    #[test]
+    fn deadline_is_measured_from_the_start_of_the_call() {
+        let mut mesh = ServiceMesh::new();
+        let budgeted = ServiceConfig {
+            retry: RetryPolicy::new(5, 100, 1_000).unwrap(),
+            deadline_ms: Some(150),
+            ..config()
+        };
+        mesh.register("svc", budgeted, 0).unwrap();
+        let now = Cell::new(0u64);
+        let clock = || now.get();
+        let mut calls = 0;
+        let result: Result<(), CallError<&str>> = mesh.call(
+            "svc",
+            None,
+            &clock,
+            // The sleep stands in for real time passing, so the clock moves.
+            &mut |ms| now.set(now.get() + ms),
+            |_| {
+                calls += 1;
+                Err("busy")
+            },
+            |_| true,
+        );
+        // Attempt 1 fails at 0 ms, retry waits 100 ms, attempt 2 fails at
+        // 100 ms, and the 200 ms backoff would end at 300 ms, past 150 ms.
+        assert_eq!(
+            result,
+            Err(CallError::DeadlineExceeded {
+                service: "svc".into()
+            })
+        );
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn generous_deadline_does_not_change_retry_results() {
+        let mut mesh = ServiceMesh::new();
+        let budgeted = ServiceConfig {
+            deadline_ms: Some(10_000),
+            ..config()
+        };
+        mesh.register("svc", budgeted, 0).unwrap();
+        let clock = || 0;
+        let result: Result<u32, CallError<&str>> = mesh.call(
+            "svc",
+            None,
+            &clock,
+            &mut |_| {},
+            |attempt| {
+                if attempt < 3 {
+                    Err("busy")
+                } else {
+                    Ok(attempt)
+                }
+            },
+            |_| true,
+        );
+        assert_eq!(result, Ok(3));
+    }
+
+    #[test]
+    fn timeout_and_deadline_must_be_positive() {
+        let mut mesh = ServiceMesh::new();
+        let zero_attempt = ServiceConfig {
+            attempt_timeout_ms: Some(0),
+            ..config()
+        };
+        assert_eq!(
+            mesh.register("svc", zero_attempt, 0),
+            Err(ResilienceError::InvalidConfig {
+                reason: "attempt_timeout_ms must be greater than 0"
+            })
+        );
+        let zero_deadline = ServiceConfig {
+            deadline_ms: Some(0),
+            ..config()
+        };
+        assert_eq!(
+            mesh.register("svc", zero_deadline, 0),
+            Err(ResilienceError::InvalidConfig {
+                reason: "deadline_ms must be greater than 0"
+            })
+        );
     }
 }

@@ -65,6 +65,8 @@ mesh.register("lifecycle", ServiceConfig {
     cooldown_ms: 30_000,                       // probe again after 30s
     rate_capacity: 20,                         // burst of 20 calls
     rate_per_second: 10,                       // sustained 10 calls/s
+    attempt_timeout_ms: Some(5_000),           // an attempt over 5s is TimedOut, not retried
+    deadline_ms: Some(20_000),                 // no retry or backoff may cross 20s in total
 }, now_ms())?;
 
 let result = mesh.call(
@@ -78,6 +80,8 @@ let result = mesh.call(
 match result {
     Err(CallError::CircuitOpen { .. }) => { /* back off, do not submit */ }
     Err(CallError::RateLimited { .. }) => { /* queue or drop */ }
+    Err(CallError::TimedOut { .. }) => { /* outcome unknown, reconcile before resubmitting */ }
+    Err(CallError::DeadlineExceeded { .. }) => { /* budget spent, give up */ }
     _ => {}
 }
 let spans = mesh.take_spans();               // export to your tracing backend
@@ -86,3 +90,11 @@ let spans = mesh.take_spans();               // export to your tracing backend
 Do not retry non-idempotent calls on ambiguous failures (for example, a
 timeout after a transaction was submitted). Mark only errors you know did not
 change state as retryable.
+
+Timeouts bound latency without changing retry rules. `attempt_timeout_ms`
+caps a single attempt, and a timed-out attempt is never retried because it may
+still have taken effect. `deadline_ms` caps the whole call, including backoff:
+the mesh stops with `DeadlineExceeded` rather than start a retry that would
+cross the budget. `ServiceMesh::call` checks an attempt's duration only after
+the closure returns, so it cannot interrupt a closure that never returns. Use
+the async variant for calls that may hang.
