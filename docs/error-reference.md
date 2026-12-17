@@ -395,6 +395,7 @@ The `governance` contract implements voting shares, proposals, quorum-based voti
 | 15 | `AlreadyExecuted` | The proposal has already been executed. |
 | 16 | `InsufficientBudget` | The treasury balance does not cover the funding grant at execution time. |
 | 17 | `TooManyVotes` | The proposal has reached the cap of 500 votes. |
+| 22 | `VoteWeightTooLow` | The voter's weight is below 0.01% (`MIN_VOTE_WEIGHT_BPS` = 1 bps) of total shares at proposal creation. Such votes cannot take one of the 500 vote slots. |
 
 
 | `InsufficientShares` | Ask an admin to mint shares, or acquire them with `transfer_shares`. Proposals need at least `min_proposal_shares`. |

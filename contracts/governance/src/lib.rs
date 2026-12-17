@@ -37,6 +37,9 @@ pub const MAX_TITLE_LEN: u32 = 128;
 /// when the proposal is finalized. Bounds spam in persistent storage (issue #1952).
 pub const MAX_ACTIVE_PROPOSALS_PER_ADDRESS: u32 = 5;
 const BPS: u64 = 10_000;
+/// Smallest vote weight, in basis points of total shares at proposal creation, that may
+/// vote. Holders below it cannot take one of the `MAX_VOTES_PER_PROPOSAL` slots (issue #2110).
+pub const MIN_VOTE_WEIGHT_BPS: u64 = 1;
 
 /// Schema of governable platform parameters: `(name, min, max)`, inclusive bounds.
 /// Only these names can be set by a parameter proposal. All values are `u64`.
@@ -109,6 +112,8 @@ pub enum ContractError {
     ExecutionDelayActive = 21,
     /// Proposer already has `MAX_ACTIVE_PROPOSALS_PER_ADDRESS` open proposals.
     ProposalLimitReached = 18,
+    /// Vote weight is below `MIN_VOTE_WEIGHT_BPS` of total shares at proposal creation.
+    VoteWeightTooLow = 22,
 }
 
 /// Rejects governance settings that are out of range. Shared by `initialize`,
@@ -566,6 +571,8 @@ impl Governance {
     /// - [`ContractError::VotingClosed`] if the proposal is not active or the period has ended
     /// - [`ContractError::InsufficientShares`] if the voter held no shares at proposal creation
     /// - [`ContractError::AlreadyVoted`] if the voter already voted on this proposal
+    /// - [`ContractError::VoteWeightTooLow`] if the weight is below [`MIN_VOTE_WEIGHT_BPS`]
+    ///   of total shares at creation. Such votes cannot take a slot under the vote cap.
     /// - [`ContractError::TooManyVotes`] if the proposal has reached its vote cap
     pub fn vote(env: Env, voter: Address, proposal_id: u64, support: bool) {
         voter.require_auth();
@@ -578,6 +585,11 @@ impl Governance {
         let weight = balance_at(&env, &voter, proposal.snapshot_seq);
         if weight == 0 {
             panic_with_error!(&env, ContractError::InsufficientShares);
+        }
+        if (weight as u128) * (BPS as u128)
+            < (proposal.total_shares_snapshot as u128) * (MIN_VOTE_WEIGHT_BPS as u128)
+        {
+            panic_with_error!(&env, ContractError::VoteWeightTooLow);
         }
         let voted_key = DataKey::Voted(proposal_id, voter.clone());
         if env.storage().persistent().has(&voted_key) {

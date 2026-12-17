@@ -437,6 +437,34 @@ fn vote_cap_is_enforced() {
     );
 }
 
+/// Issue #2110: 100 dust voters must not fill the cap against a large holder. Each
+/// dust vote is rejected before it takes a slot, so the large holder can still vote.
+#[test]
+fn dust_voters_cannot_fill_the_cap_against_a_large_holder() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let proposer = holder(&ctx, 500_000);
+    let large = holder(&ctx, 500_000);
+    let mut dust: Vec<Address> = Vec::new(&env);
+    for _ in 0..100 {
+        dust.push_back(holder(&ctx, 1));
+    }
+    let id = ctx
+        .client
+        .create_proposal(&proposer, &title(&env), &param_kind(1));
+    for voter in dust.iter() {
+        assert_eq!(
+            ctx.client.try_vote(&voter, &id, &false),
+            Err(Ok(contract_err(ContractError::VoteWeightTooLow)))
+        );
+    }
+    ctx.client.vote(&large, &id, &true);
+    let votes = ctx.client.get_votes(&id);
+    assert_eq!(votes.len(), 1);
+    assert_eq!(votes.get(0).unwrap().voter, large);
+    assert_eq!(ctx.client.get_proposal(&id).votes_for, 500_000);
+}
+
 /// Issue #2111: a vote refreshes the instance TTL, so governance state stays readable
 /// past the TTL that `initialize` originally granted.
 #[test]
@@ -445,9 +473,7 @@ fn vote_keeps_instance_state_alive_past_the_original_ttl() {
     let ctx = setup(&env);
     let a = holder(&ctx, 100);
     let _b = holder(&ctx, 100);
-    let id = ctx
-        .client
-        .create_proposal(&a, &title(&env), &param_kind(1));
+    let id = ctx.client.create_proposal(&a, &title(&env), &param_kind(1));
 
     // Just inside the TTL granted at initialization, then vote to refresh it.
     env.ledger()
