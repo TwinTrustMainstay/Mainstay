@@ -247,12 +247,20 @@ impl AssetNft {
 
     /// Sets the creator royalty charged on resales, in basis points (10,000 = 100%).
     /// Admin only. Zero disables royalties.
+    /// Emits `nft_royl` with `(old_bps, new_bps)` so indexers can see when resale economics change.
     pub fn set_royalty_bps(env: Env, admin: Address, bps: u32) {
         require_stored_admin(&env, &admin);
         if bps > 10_000 {
             panic_with_error!(&env, ContractError::InvalidRoyalty);
         }
+        let previous: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::RoyaltyBps)
+            .unwrap_or(0);
         env.storage().instance().set(&DataKey::RoyaltyBps, &bps);
+        env.events()
+            .publish((symbol_short!("nft_royl"),), (previous, bps));
     }
 
     /// Mints the NFT for an asset to `owner`. Admin only. One NFT per asset. Returns the token id.

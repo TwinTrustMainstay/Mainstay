@@ -514,6 +514,25 @@ fn creator_selling_own_nft_receives_full_price() {
 }
 
 #[test]
+fn set_royalty_emits_old_and_new_rate() {
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    // First setting: the previous rate is the default of 0.
+    ctx.client.set_royalty_bps(&ctx.admin, &1_000);
+    assert_eq!(last_event_topic(&env), symbol_short!("nft_royl"));
+    let (_, _, data) = env.events().all().last().unwrap();
+    let (old, new): (u32, u32) = TryFromVal::try_from_val(&env, &data).unwrap();
+    assert_eq!((old, new), (0, 1_000));
+
+    // A later change reports the rate it replaced.
+    ctx.client.set_royalty_bps(&ctx.admin, &250);
+    let (_, _, data) = env.events().all().last().unwrap();
+    let (old, new): (u32, u32) = TryFromVal::try_from_val(&env, &data).unwrap();
+    assert_eq!((old, new), (1_000, 250));
+}
+
+#[test]
 #[should_panic(expected = "Error(Contract, #12)")]
 fn royalty_above_100_percent_is_rejected() {
     let env = Env::default();
