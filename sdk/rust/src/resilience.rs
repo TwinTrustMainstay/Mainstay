@@ -238,6 +238,33 @@ impl TokenBucket {
     }
 }
 
+/// Why a [`ServiceMesh`] configuration operation failed.
+///
+/// Match on the variant rather than on message text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResilienceError {
+    /// A service with this name is already registered.
+    DuplicateService { service: String },
+    /// The service configuration cannot produce a valid schedule.
+    InvalidConfig { reason: &'static str },
+    /// No service with this name is registered.
+    UnknownService { service: String },
+}
+
+impl std::fmt::Display for ResilienceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DuplicateService { service } => {
+                write!(f, "service {service:?} is already registered")
+            }
+            Self::InvalidConfig { reason } => write!(f, "invalid service config: {reason}"),
+            Self::UnknownService { service } => write!(f, "service {service:?} is not registered"),
+        }
+    }
+}
+
+impl std::error::Error for ResilienceError {}
+
 /// Settings for one service registered with a [`ServiceMesh`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServiceConfig {
@@ -412,17 +439,32 @@ impl ServiceMesh {
         service: &str,
         config: ServiceConfig,
         now_ms: u64,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), ResilienceError> {
         if self.configs.contains_key(service) {
-            return Err("service is already registered");
+            return Err(ResilienceError::DuplicateService {
+                service: service.to_string(),
+            });
         }
+        let invalid = |reason| ResilienceError::InvalidConfig { reason };
         let state = ServiceState {
-            breaker: CircuitBreaker::new(config.failure_threshold, config.cooldown_ms)?,
-            bucket: TokenBucket::new(config.rate_capacity, config.rate_per_second, now_ms)?,
+            breaker: CircuitBreaker::new(config.failure_threshold, config.cooldown_ms)
+                .map_err(invalid)?,
+            bucket: TokenBucket::new(config.rate_capacity, config.rate_per_second, now_ms)
+                .map_err(invalid)?,
         };
         self.configs.insert(service.to_string(), config);
         self.states.insert(service.to_string(), state);
         Ok(())
+    }
+
+    /// The configuration a service was registered with.
+    pub fn service_config(&self, service: &str) -> Result<ServiceConfig, ResilienceError> {
+        self.configs
+            .get(service)
+            .copied()
+            .ok_or_else(|| ResilienceError::UnknownService {
+                service: service.to_string(),
+            })
     }
 
     /// The circuit state for a registered service.
@@ -887,7 +929,61 @@ mod tests {
     fn mesh_rejects_duplicate_registration() {
         let mut mesh = ServiceMesh::new();
         mesh.register("svc", config(), 0).unwrap();
-        assert!(mesh.register("svc", config(), 0).is_err());
+        assert_eq!(
+            mesh.register("svc", config(), 0),
+            Err(ResilienceError::DuplicateService {
+                service: "svc".into()
+            })
+        );
+    }
+
+    #[test]
+    fn mesh_reports_invalid_config_with_typed_reason() {
+        let mut mesh = ServiceMesh::new();
+        let no_threshold = ServiceConfig {
+            failure_threshold: 0,
+            ..config()
+        };
+        assert_eq!(
+            mesh.register("svc", no_threshold, 0),
+            Err(ResilienceError::InvalidConfig {
+                reason: "failure_threshold must be at least 1"
+            })
+        );
+        let no_capacity = ServiceConfig {
+            rate_capacity: 0,
+            ..config()
+        };
+        assert_eq!(
+            mesh.register("svc", no_capacity, 0),
+            Err(ResilienceError::InvalidConfig {
+                reason: "rate capacity must be at least 1"
+            })
+        );
+        // A rejected registration must not leave a partial entry behind.
+        assert_eq!(mesh.circuit_state("svc"), None);
+        assert!(mesh.register("svc", config(), 0).is_ok());
+    }
+
+    #[test]
+    fn service_config_returns_registered_settings_or_unknown_error() {
+        let mut mesh = ServiceMesh::new();
+        mesh.register("svc", config(), 0).unwrap();
+        assert_eq!(mesh.service_config("svc"), Ok(config()));
+        assert_eq!(
+            mesh.service_config("missing"),
+            Err(ResilienceError::UnknownService {
+                service: "missing".into()
+            })
+        );
+    }
+
+    #[test]
+    fn resilience_error_messages_name_the_service() {
+        let err = ResilienceError::DuplicateService {
+            service: "lending".into(),
+        };
+        assert_eq!(err.to_string(), "service \"lending\" is already registered");
     }
 
     #[test]
