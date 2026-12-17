@@ -9,6 +9,8 @@
 //! Each incident carries action items, which the owner marks complete to track lessons learned.
 
 #[cfg(test)]
+mod property;
+#[cfg(test)]
 mod test;
 
 use shared::{extend_persistent_ttl, require_admin};
