@@ -771,6 +771,257 @@ fn token_can_only_change_while_treasury_is_empty() {
     );
 }
 
+/// Creates a proposal to set FEE_BPS to `value`, votes it through and finalizes it as Passed.
+fn passed_param_proposal(ctx: &Ctx, value: u64) -> u64 {
+    let a = holder(ctx, 100);
+    let id = ctx
+        .client
+        .create_proposal(&a, &title(ctx.env), &param_kind(value));
+    ctx.client.vote(&a, &id, &true);
+    at(ctx.env, ctx.env.ledger().timestamp() + PERIOD);
+    assert_eq!(ctx.client.finalize_proposal(&id), ProposalStatus::Passed);
+    id
+}
+
+fn guardian_set(ctx: &Ctx, count: u32) -> soroban_sdk::Vec<Address> {
+    let mut guardians = soroban_sdk::Vec::new(ctx.env);
+    for _ in 0..count {
+        guardians.push_back(Address::generate(ctx.env));
+    }
+    guardians
+}
+
+#[test]
+fn guardian_multisig_cancels_passed_proposal_and_emits_event() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let guardians = guardian_set(&ctx, 3);
+    ctx.client.set_guardians(&ctx.admin, &guardians, &2);
+    let id = passed_param_proposal(&ctx, 25);
+
+    let signers =
+        soroban_sdk::Vec::from_array(&env, [guardians.get(0).unwrap(), guardians.get(2).unwrap()]);
+    let reason = String::from_str(&env, "Fee change is harmful");
+    ctx.client.cancel_passed_proposal(&id, &signers, &reason);
+
+    // `env.events()` only covers the most recent invocation, so read it before any other call.
+    let topics =
+        soroban_sdk::Vec::from_array(&env, [CANCEL_TOPIC.into_val(&env), id.into_val(&env)]);
+    let payload: (soroban_sdk::Vec<Address>, String) = last_event_data(&env, topics).into_val(&env);
+    assert_eq!(payload, (signers.clone(), reason.clone()));
+    assert_eq!(
+        ctx.client.get_proposal(&id).status,
+        ProposalStatus::Cancelled
+    );
+
+    // A cancelled proposal cannot be executed, and the parameter stays unset.
+    assert_eq!(
+        ctx.client.try_execute_proposal(&id),
+        Err(Ok(contract_err(ContractError::ProposalCancelled)))
+    );
+    assert_eq!(ctx.client.get_parameter(&symbol_short!("FEE_BPS")), None);
+    // Cancelling again is rejected.
+    assert_eq!(
+        ctx.client.try_cancel_passed_proposal(
+            &id,
+            &signers_of(&env, &guardians, 2),
+            &String::from_str(&env, "again")
+        ),
+        Err(Ok(contract_err(ContractError::ProposalCancelled)))
+    );
+}
+
+fn signers_of(
+    env: &Env,
+    guardians: &soroban_sdk::Vec<Address>,
+    n: u32,
+) -> soroban_sdk::Vec<Address> {
+    let mut out = soroban_sdk::Vec::new(env);
+    for i in 0..n {
+        out.push_back(guardians.get(i).unwrap());
+    }
+    out
+}
+
+#[test]
+fn cancel_requires_threshold_of_distinct_guardians() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let guardians = guardian_set(&ctx, 3);
+    ctx.client.set_guardians(&ctx.admin, &guardians, &2);
+    let id = passed_param_proposal(&ctx, 25);
+    let reason = String::from_str(&env, "harm");
+    let outsider = Address::generate(&env);
+
+    assert_eq!(
+        ctx.client
+            .try_cancel_passed_proposal(&id, &signers_of(&env, &guardians, 1), &reason),
+        Err(Ok(contract_err(ContractError::GuardianThresholdNotMet)))
+    );
+    let not_a_guardian = soroban_sdk::Vec::from_array(&env, [guardians.get(0).unwrap(), outsider]);
+    assert_eq!(
+        ctx.client
+            .try_cancel_passed_proposal(&id, &not_a_guardian, &reason),
+        Err(Ok(contract_err(ContractError::NotGuardian)))
+    );
+    // One guardian signing twice does not count as two.
+    let duplicated =
+        soroban_sdk::Vec::from_array(&env, [guardians.get(0).unwrap(), guardians.get(0).unwrap()]);
+    assert_eq!(
+        ctx.client
+            .try_cancel_passed_proposal(&id, &duplicated, &reason),
+        Err(Ok(contract_err(ContractError::NotGuardian)))
+    );
+    assert_eq!(ctx.client.get_proposal(&id).status, ProposalStatus::Passed);
+}
+
+#[test]
+fn cancel_requires_a_reason_and_configured_guardians() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let id = passed_param_proposal(&ctx, 25);
+    let guardians = guardian_set(&ctx, 1);
+
+    assert_eq!(
+        ctx.client.try_cancel_passed_proposal(
+            &id,
+            &signers_of(&env, &guardians, 1),
+            &String::from_str(&env, "reason"),
+        ),
+        Err(Ok(contract_err(ContractError::GuardiansNotConfigured)))
+    );
+
+    ctx.client.set_guardians(&ctx.admin, &guardians, &1);
+    assert_eq!(
+        ctx.client.try_cancel_passed_proposal(
+            &id,
+            &signers_of(&env, &guardians, 1),
+            &String::from_str(&env, ""),
+        ),
+        Err(Ok(contract_err(ContractError::ReasonRequired)))
+    );
+    let too_long = String::from_bytes(&env, &[b'x'; (MAX_CANCEL_REASON_LEN + 1) as usize]);
+    assert_eq!(
+        ctx.client
+            .try_cancel_passed_proposal(&id, &signers_of(&env, &guardians, 1), &too_long),
+        Err(Ok(contract_err(ContractError::ReasonRequired)))
+    );
+}
+
+#[test]
+fn cancel_only_applies_to_passed_proposals() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let guardians = guardian_set(&ctx, 1);
+    ctx.client.set_guardians(&ctx.admin, &guardians, &1);
+    let signers = signers_of(&env, &guardians, 1);
+    let reason = String::from_str(&env, "harm");
+
+    // Still active: voting has not been finalized.
+    let a = holder(&ctx, 100);
+    let active = ctx
+        .client
+        .create_proposal(&a, &title(&env), &param_kind(25));
+    assert_eq!(
+        ctx.client
+            .try_cancel_passed_proposal(&active, &signers, &reason),
+        Err(Ok(contract_err(ContractError::ProposalNotPassed)))
+    );
+
+    // Rejected: no votes were cast, so turnout never reaches quorum.
+    at(&env, ctx.env.ledger().timestamp() + PERIOD);
+    assert_eq!(
+        ctx.client.finalize_proposal(&active),
+        ProposalStatus::NoQuorum
+    );
+    assert_eq!(
+        ctx.client
+            .try_cancel_passed_proposal(&active, &signers, &reason),
+        Err(Ok(contract_err(ContractError::ProposalNotPassed)))
+    );
+
+    // Executed: too late to cancel.
+    let done = passed_param_proposal(&ctx, 30);
+    ctx.client.execute_proposal(&done);
+    assert_eq!(
+        ctx.client
+            .try_cancel_passed_proposal(&done, &signers, &reason),
+        Err(Ok(contract_err(ContractError::AlreadyExecuted)))
+    );
+}
+
+#[test]
+fn cancel_is_allowed_during_execution_delay() {
+    const DELAY: u64 = 500;
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|li| li.timestamp = T0);
+    let admin = Address::generate(&env);
+    let id_contract = env.register(Governance, ());
+    let client = GovernanceClient::new(&env, &id_contract);
+    let mut cfg = config();
+    cfg.execution_delay_secs = DELAY;
+    client.initialize(&admin, &cfg);
+    let ctx = Ctx {
+        env: &env,
+        client,
+        admin,
+        token: Address::generate(&env),
+    };
+    let guardians = guardian_set(&ctx, 1);
+    ctx.client.set_guardians(&ctx.admin, &guardians, &1);
+    let id = passed_param_proposal(&ctx, 25);
+
+    // The delay is still running, and the guardian can already cancel.
+    ctx.client.cancel_passed_proposal(
+        &id,
+        &signers_of(&env, &guardians, 1),
+        &String::from_str(&env, "harm"),
+    );
+    at(&env, T0 + PERIOD + DELAY);
+    assert_eq!(
+        ctx.client.try_execute_proposal(&id),
+        Err(Ok(contract_err(ContractError::ProposalCancelled)))
+    );
+}
+
+#[test]
+fn guardian_set_is_admin_only_and_validated() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let guardians = guardian_set(&ctx, 2);
+    let stranger = Address::generate(&env);
+
+    assert_eq!(
+        ctx.client.try_set_guardians(&stranger, &guardians, &1),
+        Err(Ok(contract_err(ContractError::UnauthorizedAdmin)))
+    );
+    let empty = soroban_sdk::Vec::<Address>::new(&env);
+    assert_eq!(
+        ctx.client.try_set_guardians(&ctx.admin, &empty, &1),
+        Err(Ok(contract_err(ContractError::InvalidGuardianSet)))
+    );
+    assert_eq!(
+        ctx.client.try_set_guardians(&ctx.admin, &guardians, &0),
+        Err(Ok(contract_err(ContractError::InvalidGuardianSet)))
+    );
+    assert_eq!(
+        ctx.client.try_set_guardians(&ctx.admin, &guardians, &3),
+        Err(Ok(contract_err(ContractError::InvalidGuardianSet)))
+    );
+    let dup =
+        soroban_sdk::Vec::from_array(&env, [guardians.get(0).unwrap(), guardians.get(0).unwrap()]);
+    assert_eq!(
+        ctx.client.try_set_guardians(&ctx.admin, &dup, &1),
+        Err(Ok(contract_err(ContractError::InvalidGuardianSet)))
+    );
+    let too_many = guardian_set(&ctx, MAX_GUARDIANS + 1);
+    assert_eq!(
+        ctx.client.try_set_guardians(&ctx.admin, &too_many, &1),
+        Err(Ok(contract_err(ContractError::InvalidGuardianSet)))
+    );
+}
+
 #[test]
 fn config_proposal_rejects_invalid_settings() {
     let env = Env::default();

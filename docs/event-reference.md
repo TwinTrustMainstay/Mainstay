@@ -423,6 +423,13 @@ Two events share this symbol. Their topics differ:
 - **Emission Conditions**: Emitted by `execute_proposal` for a `Parameter` proposal. `before` is `None` if the parameter had never been set.
 - **Use Cases**: Track the value history of each governable parameter (`FEE_BPS`, `SLASH_BPS`, `HEARTBEAT`), with the proposal that changed it.
 
+### 10. `GOV_CNCL` — Passed Proposal Cancelled
+
+- **Topics**: `(Symbol("GOV_CNCL"), proposal_id: u64)`
+- **Data**: `(signers: Vec<Address>, reason: String)`. `signers` are the guardians who authorized the cancellation, and `reason` is the required, non-empty explanation.
+- **Emission Conditions**: Emitted by `cancel_passed_proposal` after the proposal's status is set to `Cancelled`. Only proposals in the `Passed` state can be cancelled, so a cancelled proposal is never executed.
+- **Use Cases**: Alert on emergency cancellations, and record the reason and the guardians who approved it.
+
 ---
 
 ## Parsing Event Data

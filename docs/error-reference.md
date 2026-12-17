@@ -356,7 +356,7 @@ Errors returned by the `timestamping` contract (`contracts/timestamping`).
 | 21 | `AuctionModeMismatch` | The action does not match the auction's mode. Use `place_bid` for open auctions and `commit_bid`/`reveal_bid` for sealed ones. |
 | 22 | `BidLimitReached` | The auction already holds the maximum of 100 bids. |
 
-Status values written by the contract: `Active`, `Passed`, `Rejected`, `NoQuorum`, `Executed` are governance proposal states, and `Valid`, `GracePeriod`, `HardExpired`, `Revoked`, `NotFound`, `Suspended`, `Expired` mirror the engineer registry's credential states. Auction status values are `Open`, `Unawarded`, `Awarded`, `Disputed`, and `Resolved`.
+Status values written by the contract: `Active`, `Passed`, `Rejected`, `NoQuorum`, `Executed`, `Cancelled` are governance proposal states, and `Valid`, `GracePeriod`, `HardExpired`, `Revoked`, `NotFound`, `Suspended`, `Expired` mirror the engineer registry's credential states. Auction status values are `Open`, `Unawarded`, `Awarded`, `Disputed`, and `Resolved`.
 
 ### Resolution guidance
 
@@ -401,6 +401,12 @@ The `governance` contract implements voting shares, proposals, quorum-based voti
 | 21 | `ExecutionDelayActive` | `execute_proposal` was called before `execution_delay_secs` elapsed after finalization. |
 | 22 | `TokenNotConfigured` | A treasury operation ran before the admin called `set_token`. |
 | 23 | `TreasuryNotEmpty` | `set_token` was called while the treasury still holds funds. The token can only change when the treasury is empty. |
+| 24 | `GuardiansNotConfigured` | `cancel_passed_proposal` was called before the admin set a guardian set with `set_guardians`. |
+| 25 | `InvalidGuardianSet` | The guardian set is empty or has more than 10 members, contains duplicates, or the threshold is zero or above the number of guardians. |
+| 26 | `NotGuardian` | A cancellation signer is not in the guardian set, or appears more than once in the signer list. |
+| 27 | `GuardianThresholdNotMet` | Fewer distinct guardians signed the cancellation than the configured threshold. |
+| 28 | `ReasonRequired` | The cancellation reason is empty or longer than 256 bytes. |
+| 29 | `ProposalCancelled` | The proposal was cancelled by the guardians. It cannot be cancelled again or executed. |
 
 
 | `InsufficientShares` | Ask an admin to mint shares, or acquire them with `transfer_shares`. Proposals need at least `min_proposal_shares`. |
