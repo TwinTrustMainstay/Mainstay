@@ -300,11 +300,14 @@ impl PushQueue {
         self.dropped
     }
 
-    /// Notifications still waiting for `device`, oldest first.
-    pub fn pending(&self, device: &str) -> Vec<PushNotification> {
+    /// Up to `limit` notifications still waiting for `device`, oldest first.
+    ///
+    /// The limit bounds the response size for devices with a long backlog. Acknowledge
+    /// the delivered IDs and call again to fetch the next page.
+    pub fn pending(&self, device: &str, limit: usize) -> Vec<PushNotification> {
         self.queues
             .get(device)
-            .map(|q| q.iter().cloned().collect())
+            .map(|q| q.iter().take(limit).cloned().collect())
             .unwrap_or_default()
     }
 
@@ -528,11 +531,43 @@ mod tests {
             }),
             "new notification rejected when full"
         );
-        let ids: Vec<u64> = q.pending("dev").iter().map(|n| n.id).collect();
+        let ids: Vec<u64> = q.pending("dev", 10).iter().map(|n| n.id).collect();
         assert_eq!(ids, vec![1, 2]);
         assert_eq!(q.ack("dev", &[2]), 1);
-        assert_eq!(q.pending("dev").len(), 1);
+        assert_eq!(q.pending("dev", 10).len(), 1);
         assert_eq!(q.ack("unknown", &[1]), 0);
+    }
+
+    #[test]
+    fn push_queue_pending_pages_through_a_large_backlog() {
+        let mut q = PushQueue::new(250);
+        for id in 1..=120 {
+            q.enqueue(
+                "dev",
+                PushNotification {
+                    id,
+                    kind: "alert".into(),
+                    body: String::new(),
+                },
+            )
+            .unwrap();
+        }
+        // A page is capped at the requested limit, oldest first.
+        let first: Vec<u64> = q.pending("dev", 50).iter().map(|n| n.id).collect();
+        assert_eq!(first.len(), 50);
+        assert_eq!(first.first(), Some(&1));
+        assert_eq!(first.last(), Some(&50));
+
+        // Acknowledging a page lets the next call return the following page.
+        q.ack("dev", &first);
+        let second: Vec<u64> = q.pending("dev", 50).iter().map(|n| n.id).collect();
+        assert_eq!(second.first(), Some(&51));
+        assert_eq!(second.len(), 50);
+
+        // A limit larger than the backlog returns everything; zero returns nothing.
+        assert_eq!(q.pending("dev", 1_000).len(), 70);
+        assert!(q.pending("dev", 0).is_empty());
+        assert!(q.pending("unknown", 10).is_empty());
     }
 
     #[test]
