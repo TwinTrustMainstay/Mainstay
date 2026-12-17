@@ -725,3 +725,92 @@ fn open_dispute_rejects_reason_over_max_length() {
         &test_evidence(&env),
     );
 }
+
+#[test]
+fn timed_out_dispute_records_timed_out_outcome() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    env.ledger().set_timestamp(1_000);
+    let id = open_test_dispute(&ctx, &eng);
+    env.ledger().set_timestamp(1_000 + DISPUTE_TIMEOUT_SECS);
+
+    ctx.client.withdraw_bond(&eng, &100);
+
+    let record = ctx.client.get_dispute(&eng, &id);
+    assert_eq!(record.outcome, DisputeOutcome::TimedOut);
+    assert_eq!(record.reason, test_reason(&env));
+    assert_eq!(record.evidence_hash, test_evidence(&env));
+}
+
+#[test]
+fn timeout_is_logged_as_its_own_event_not_dispute_resolved() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    env.ledger().set_timestamp(1_000);
+    open_test_dispute(&ctx, &eng);
+    env.ledger().set_timestamp(1_000 + DISPUTE_TIMEOUT_SECS);
+
+    ctx.client.withdraw_bond(&eng, &100);
+
+    let history = ctx.client.get_history(&eng);
+    let mut timed_out = 0;
+    let mut resolved = 0;
+    for event in history.iter() {
+        match event.kind {
+            EventKind::DisputeTimedOut => timed_out += 1,
+            EventKind::DisputeResolved => resolved += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(timed_out, 1);
+    assert_eq!(resolved, 0);
+}
+
+#[test]
+fn admin_resolution_still_records_resolved_not_timed_out() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    env.ledger().set_timestamp(1_000);
+    let id = open_test_dispute(&ctx, &eng);
+    ctx.client
+        .resolve_dispute(&ctx.admin, &eng, &DisputeOutcome::Dismissed);
+
+    assert_eq!(
+        ctx.client.get_dispute(&eng, &id).outcome,
+        DisputeOutcome::Dismissed
+    );
+    let history = ctx.client.get_history(&eng);
+    assert!(history
+        .iter()
+        .all(|e| e.kind != EventKind::DisputeTimedOut));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #15)")]
+fn resolve_dispute_rejects_timed_out_outcome() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    open_test_dispute(&ctx, &eng);
+    ctx.client
+        .resolve_dispute(&ctx.admin, &eng, &DisputeOutcome::TimedOut);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #15)")]
+fn resolve_dispute_rejects_pending_outcome() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    open_test_dispute(&ctx, &eng);
+    ctx.client
+        .resolve_dispute(&ctx.admin, &eng, &DisputeOutcome::Pending);
+}

@@ -26,6 +26,11 @@ Contract token, typically native XLM.
 - **Dispute**: `open_dispute` freezes withdrawals and makes the engineer not bonded.
   The reason must be non-empty and at most 256 bytes. `resolve_dispute` lifts the freeze
   without penalty.
+- **Dispute timeout**: a dispute that stays open for `DISPUTE_TIMEOUT_SECS` (30 days) lapses
+  when the engineer next calls `withdraw_bond`. Its outcome is recorded as `TimedOut`, and the
+  history logs a `DisputeTimedOut` event. A timeout is not a finding that the engineer was
+  cleared, so it is never recorded as `Dismissed` or as `DisputeResolved`. `resolve_dispute`
+  rejects `Pending` and `TimedOut` as outcomes.
 - **Slashing**: `slash` moves part of the bond to the treasury. It also resets the streak.
 - **Recovery**: after any slash, the engineer must reach `RECOVERY_STREAK` consecutive good
   jobs before withdrawing. Good performance is what restores withdrawal rights. If the streak

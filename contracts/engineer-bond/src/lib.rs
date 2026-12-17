@@ -82,6 +82,8 @@ pub enum ContractError {
     EmptyReason = 13,
     /// Dispute reason exceeds [`MAX_REASON_LEN`] bytes.
     ReasonTooLong = 14,
+    /// The requested outcome cannot be set by an admin (`Pending` or `TimedOut`).
+    InvalidOutcome = 15,
 }
 
 /// Outcome recorded when a dispute is resolved.
@@ -95,6 +97,10 @@ pub enum DisputeOutcome {
     Upheld = 1,
     /// The complaint was rejected; the engineer was cleared.
     Dismissed = 2,
+    /// The dispute lapsed after [`DISPUTE_TIMEOUT_SECS`] without an admin decision. Set by the
+    /// contract, never by [`EngineerBond::resolve_dispute`]. Distinct from `Dismissed`: a
+    /// timeout is not a finding that the engineer was cleared.
+    TimedOut = 3,
 }
 
 #[contracttype]
@@ -108,6 +114,7 @@ pub enum EventKind {
     PoorJob = 4,
     DisputeOpened = 5,
     DisputeResolved = 6,
+    DisputeTimedOut = 7,
 }
 
 #[contracttype]
@@ -364,6 +371,9 @@ impl EngineerBond {
     /// Closes an open dispute and records its outcome.
     pub fn resolve_dispute(env: Env, admin: Address, engineer: Address, outcome: DisputeOutcome) {
         require_stored_admin(&env, &admin);
+        if matches!(outcome, DisputeOutcome::Pending | DisputeOutcome::TimedOut) {
+            panic_with_error!(&env, ContractError::InvalidOutcome);
+        }
         let mut bond = load_bond(&env, &engineer);
         if !bond.dispute_open {
             panic_with_error!(&env, ContractError::NoOpenDispute);
@@ -454,9 +464,17 @@ impl EngineerBond {
             if env.ledger().timestamp() < deadline {
                 panic_with_error!(&env, ContractError::DisputeOpen);
             }
+            let mut dispute = load_dispute(&env, &engineer, bond.dispute_count);
+            dispute.outcome = DisputeOutcome::TimedOut;
+            save_dispute(&env, &engineer, &dispute);
+
             bond.dispute_open = false;
             bond.dispute_opened_at = 0;
-            record(&env, &engineer, EventKind::DisputeResolved, 0);
+            record(&env, &engineer, EventKind::DisputeTimedOut, 0);
+            env.events().publish(
+                (symbol_short!("disp_tmo"),),
+                (engineer.clone(), dispute.id),
+            );
         }
         if amount > bond.staked {
             panic_with_error!(&env, ContractError::InsufficientBond);
