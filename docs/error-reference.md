@@ -395,6 +395,7 @@ The `governance` contract implements voting shares, proposals, quorum-based voti
 | 15 | `AlreadyExecuted` | The proposal has already been executed. |
 | 16 | `InsufficientBudget` | The treasury balance does not cover the funding grant at execution time. |
 | 17 | `TooManyVotes` | The proposal has reached the cap of 500 votes. |
+| 22 | `VoteWeightTooLow` | The voter's weight is below 0.01% (`MIN_VOTE_WEIGHT_BPS` = 1 bps) of total shares at proposal creation. Such votes cannot take one of the 500 vote slots. |
 
 
 | `InsufficientShares` | Ask an admin to mint shares, or acquire them with `transfer_shares`. Proposals need at least `min_proposal_shares`. |
@@ -406,7 +407,7 @@ The `governance` contract implements voting shares, proposals, quorum-based voti
 | 5 | `AuthorityAlreadyExists` | An authority with this key is already registered, including a revoked one. |
 | 6 | `AuthorityRevoked` | The authority has been revoked and can no longer attest. |
 | 7 | `AuthorityExpired` | The attested time is past the authority's validity window. |
-| 8 | `RecordExists` | A timestamp is already recorded for this record id. |
+| 8 | `RecordExists` | A timestamp is already recorded for this record id, or the id was pruned and cannot be reused. |
 | 9 | `RecordNotFound` | No timestamp record exists for this id. |
 | 10 | `FutureTimestamp` | The attested time is more than `MAX_CLOCK_SKEW_SECS` (300 s) ahead of the ledger clock. |
 | 11 | `StaleRenewal` | A renewal's time is not later than the record's latest timestamp. |
@@ -415,6 +416,8 @@ The `governance` contract implements voting shares, proposals, quorum-based voti
 | 14 | `InvalidAuthorityValidity` | The authority's validity end is not in the future. |
 | 15 | `HistoryFull` | The authority history has reached `MAX_HISTORY_ENTRIES` (200). |
 | 16 | `InvalidRevocationTime` | A revocation was set to take effect in the future. |
+| 17 | `RecordNotPrunable` | `prune_record` was called before the record's validity and grace period (`expires_at` + grace) had both passed. |
+| 18 | `InvalidGrace` | The grace period is outside the allowed range (30 days to the maximum validity period). |
 
 
 - **`AuthorityExpired`** – the TSA key's window has ended. Renew the authority (`renew_authority`) or use a current key.

@@ -57,7 +57,10 @@ create_proposal ──► Active ──(voting period ends)──► finalize_pr
    `now < voting_ends_at`. Each holder votes once per proposal. Weight equals the holder's
    current balance. Voting locks the holder's balance until `voting_ends_at`, so the same
    shares cannot be moved and voted again. Each proposal accepts at most
-   `MAX_VOTES_PER_PROPOSAL` (500) votes.
+   `MAX_VOTES_PER_PROPOSAL` (500) votes. A vote must carry at least `MIN_VOTE_WEIGHT_BPS`
+   (1 bps, 0.01%) of total shares at creation, or it fails with `VoteWeightTooLow`. This stops
+   dust accounts from filling the cap. A holder with a larger share can still vote, and a
+   vote that fails this check takes no slot.
 3. **Finalize.** `finalize_proposal` is callable by anyone once `now >= voting_ends_at`. It
    records the outcome. Calling it twice returns `AlreadyFinalized`.
 4. **Execute.** `execute_proposal` is callable by anyone, once, and only for `Passed`
@@ -140,6 +143,7 @@ holders do not count against approval but do count toward quorum only if they vo
 | `AlreadyExecuted` | 15 | Execute called twice. |
 | `InsufficientBudget` | 16 | Funding grant exceeds the treasury balance at execution. |
 | `TooManyVotes` | 17 | Proposal reached `MAX_VOTES_PER_PROPOSAL`. |
+| `VoteWeightTooLow` | 22 | Vote weight is below `MIN_VOTE_WEIGHT_BPS` of total shares at creation. |
 
 ## Related documents
 
