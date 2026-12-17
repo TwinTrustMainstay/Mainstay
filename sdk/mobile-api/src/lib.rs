@@ -24,6 +24,8 @@ pub enum MobileApiError {
     UnsupportedVersion { requested: u32, supported: Vec<u32> },
     /// The client has exhausted its request budget. Retry after the given seconds.
     RateLimited { retry_after_secs: u64 },
+    /// The limiter already tracks `max_clients` clients and none is idle enough to evict.
+    ClientLimitReached { max_clients: usize },
 }
 
 /// Parse `v2` or `2` into a major version number.
@@ -49,14 +51,23 @@ pub fn negotiate_version(requested: &str, supported: &[u32]) -> Result<u32, Mobi
     }
 }
 
+/// Default cap on the number of clients a [`RateLimiter`] tracks at once.
+pub const DEFAULT_MAX_CLIENTS: usize = 10_000;
+
 /// Token-bucket rate limiter keyed by client ID.
 ///
 /// Time is passed in explicitly (seconds) so the limiter is deterministic and easy
 /// to test. Token math uses milli-tokens to avoid floating point.
+///
+/// Memory is bounded: a bucket that has been idle for a full refill period is back
+/// at capacity, so it is evicted without changing any client's allowance. New
+/// clients are refused with [`MobileApiError::ClientLimitReached`] when
+/// `max_clients` buckets are tracked and none of them is idle enough to evict.
 #[derive(Debug)]
 pub struct RateLimiter {
     capacity_milli: u64,
     refill_milli_per_sec: u64,
+    max_clients: usize,
     buckets: HashMap<String, Bucket>,
 }
 
@@ -78,15 +89,53 @@ impl RateLimiter {
         Self {
             capacity_milli: capacity as u64 * 1000,
             refill_milli_per_sec: refill_per_sec as u64 * 1000,
+            max_clients: DEFAULT_MAX_CLIENTS,
             buckets: HashMap::new(),
         }
+    }
+
+    /// Set the maximum number of clients tracked at once.
+    ///
+    /// # Panics
+    /// Panics if `max_clients` is zero.
+    pub fn with_max_clients(mut self, max_clients: usize) -> Self {
+        assert!(max_clients > 0, "max_clients must be > 0");
+        self.max_clients = max_clients;
+        self
+    }
+
+    /// Number of clients currently tracked.
+    pub fn tracked_clients(&self) -> usize {
+        self.buckets.len()
+    }
+
+    /// Seconds a bucket must sit idle to be back at full capacity.
+    fn idle_period_secs(&self) -> u64 {
+        self.capacity_milli.div_ceil(self.refill_milli_per_sec)
+    }
+
+    /// Drop every bucket that has been idle for at least a full refill period.
+    fn evict_idle(&mut self, now_secs: u64) {
+        let idle = self.idle_period_secs();
+        self.buckets
+            .retain(|_, b| now_secs.saturating_sub(b.last_secs) < idle);
     }
 
     /// Consume one request token for `client` at time `now_secs`.
     ///
     /// # Errors
     /// Returns [`MobileApiError::RateLimited`] with the seconds until the next token if the bucket is empty.
+    /// Returns [`MobileApiError::ClientLimitReached`] if `client` is new and the limiter is full.
     pub fn check(&mut self, client: &str, now_secs: u64) -> Result<(), MobileApiError> {
+        if !self.buckets.contains_key(client) {
+            self.evict_idle(now_secs);
+            if self.buckets.len() >= self.max_clients {
+                return Err(MobileApiError::ClientLimitReached {
+                    max_clients: self.max_clients,
+                });
+            }
+        }
+
         let cap = self.capacity_milli;
         let refill = self.refill_milli_per_sec;
         let bucket = self.buckets.entry(client.to_string()).or_insert(Bucket {
@@ -317,6 +366,66 @@ mod tests {
         assert!(rl.check("a", 1).is_ok());
         // Another client is unaffected
         assert!(rl.check("b", 1).is_ok());
+    }
+
+    #[test]
+    fn rate_limiter_evicts_buckets_idle_for_a_full_refill_period() {
+        // Capacity 2 at 1/s: a bucket is full again after 2 idle seconds.
+        let mut rl = RateLimiter::new(2, 1);
+        assert!(rl.check("a", 0).is_ok());
+        assert_eq!(rl.tracked_clients(), 1);
+
+        // Inserting a new client at t=1 keeps "a" (only 1s idle).
+        assert!(rl.check("b", 1).is_ok());
+        assert_eq!(rl.tracked_clients(), 2);
+
+        // At t=2 "a" has been idle for 2s and is evicted; "b" is still fresh.
+        assert!(rl.check("c", 2).is_ok());
+        assert_eq!(rl.tracked_clients(), 2);
+    }
+
+    #[test]
+    fn rate_limiter_eviction_does_not_change_allowance() {
+        let mut rl = RateLimiter::new(2, 1);
+        assert!(rl.check("a", 0).is_ok());
+        assert!(rl.check("a", 0).is_ok());
+        assert!(rl.check("a", 0).is_err());
+        // Let "a" go idle long enough to be evicted, then come back: it gets a full burst.
+        assert!(rl.check("b", 2).is_ok());
+        assert!(rl.check("a", 2).is_ok());
+        assert!(rl.check("a", 2).is_ok());
+        assert!(rl.check("a", 2).is_err());
+    }
+
+    #[test]
+    fn rate_limiter_rejects_new_clients_when_full_of_active_buckets() {
+        let mut rl = RateLimiter::new(5, 1).with_max_clients(2);
+        assert!(rl.check("a", 0).is_ok());
+        assert!(rl.check("b", 0).is_ok());
+        assert_eq!(
+            rl.check("c", 0),
+            Err(MobileApiError::ClientLimitReached { max_clients: 2 })
+        );
+        // Existing clients are still served at the cap.
+        assert!(rl.check("a", 0).is_ok());
+        assert_eq!(rl.tracked_clients(), 2);
+    }
+
+    #[test]
+    fn rate_limiter_admits_new_client_once_an_idle_bucket_is_evicted() {
+        let mut rl = RateLimiter::new(5, 1).with_max_clients(2);
+        assert!(rl.check("a", 0).is_ok());
+        assert!(rl.check("b", 0).is_ok());
+        assert!(rl.check("c", 0).is_err());
+        // "a" and "b" have been idle for the 5s refill period, so room opens up.
+        assert!(rl.check("c", 5).is_ok());
+        assert_eq!(rl.tracked_clients(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "max_clients must be > 0")]
+    fn rate_limiter_rejects_zero_client_cap() {
+        let _ = RateLimiter::new(1, 1).with_max_clients(0);
     }
 
     #[test]
