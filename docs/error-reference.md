@@ -404,7 +404,7 @@ The `governance` contract implements voting shares, proposals, quorum-based voti
 
 | 4 | `AuthorityNotFound` | No timestamp authority is registered under this key. |
 | 5 | `AuthorityAlreadyExists` | An authority with this key is already registered, including a revoked one. |
-| 6 | `AuthorityRevoked` | The authority has been revoked and can no longer attest. |
+| 6 | `AuthorityRevoked` | The authority is revoked and the attested time is at or after its `revoked_at`. Times before `revoked_at` are still accepted. |
 | 7 | `AuthorityExpired` | The attested time is past the authority's validity window. |
 | 8 | `RecordExists` | A timestamp is already recorded for this record id. |
 | 9 | `RecordNotFound` | No timestamp record exists for this id. |
@@ -415,11 +415,16 @@ The `governance` contract implements voting shares, proposals, quorum-based voti
 | 14 | `InvalidAuthorityValidity` | The authority's validity end is not in the future. |
 | 15 | `HistoryFull` | The authority history has reached `MAX_HISTORY_ENTRIES` (200). |
 | 16 | `InvalidRevocationTime` | A revocation was set to take effect in the future. |
+| 17 | `InvalidSignature` | The attestation's Ed25519 signature does not verify against the authority key. Nothing is stored. |
+| 18 | `RecordValidityMissing` | The stored record validity is missing, usually because instance storage expired. No record is created with the default period in its place. |
+| 19 | `AuthorityNotRevoked` | `reactivate_authority` was called for an authority that is not revoked. Only revoked keys can be reinstated. |
 
 
 - **`AuthorityExpired`** – the TSA key's window has ended. Renew the authority (`renew_authority`) or use a current key.
-- **`AuthorityRevoked`** – the key is revoked. Obtain attestations from the replacement authority. Revoked keys cannot be re-registered.
+- **`AuthorityRevoked`** – the key is revoked. Obtain attestations from the replacement authority. A revoked key cannot be re-added with `add_authority`; the admin can reinstate it with `reactivate_authority` under the policy in [timestamping.md](timestamping.md#key-reinstatement-policy).
 - **`FutureTimestamp`** – the TSA's clock is ahead of the ledger. Check the relayer's clock sync.
+- **`RecordValidityMissing`** – the contract's instance storage has lapsed. Ask the admin to call `set_record_validity` to restore the stored period, then resubmit. The contract extends instance TTL on admin writes and submissions, so this should only happen after a long period with no activity.
+- **`InvalidSignature`** – the attestation was altered or signed with a different key or domain tag. Re-sign the exact message in [timestamping.md](timestamping.md#integrating-an-external-tsa) with the registered key.
 - **`HistoryFull`** – archive `get_authority_history` off-chain, then start a new deployment if the log has to be reset.
 
 ## Common patterns across all contracts
