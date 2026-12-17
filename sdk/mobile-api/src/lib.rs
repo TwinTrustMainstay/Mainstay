@@ -13,7 +13,7 @@
 //! Wire these into an HTTP server (for example the one described in
 //! `terraform/modules/api-server`) to serve mobile clients.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// Errors returned by the mobile API helpers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,6 +245,16 @@ pub struct PushNotification {
     pub body: String,
 }
 
+/// Result of [`PushQueue::ack`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AckReport {
+    /// Number of notifications removed from the queue.
+    pub removed: usize,
+    /// Requested IDs that were not queued for the device, in request order.
+    /// Includes IDs that were already acknowledged.
+    pub unknown: Vec<u64>,
+}
+
 /// Per-device push queue. Bounded: when a device's queue is full, `enqueue` returns
 /// [`MobileApiError::QueueFull`] and the new notification is not queued. Each such
 /// rejection is counted, see [`PushQueue::dropped_count`].
@@ -311,14 +321,30 @@ impl PushQueue {
             .unwrap_or_default()
     }
 
-    /// Acknowledge delivered notifications. Returns how many were removed.
-    pub fn ack(&mut self, device: &str, ids: &[u64]) -> usize {
+    /// Acknowledge delivered notifications.
+    ///
+    /// Returns an [`AckReport`] with how many were removed and which requested IDs were
+    /// not queued for `device`. An ID that was already acknowledged is reported as unknown.
+    pub fn ack(&mut self, device: &str, ids: &[u64]) -> AckReport {
+        let requested: HashSet<u64> = ids.iter().copied().collect();
         let Some(queue) = self.queues.get_mut(device) else {
-            return 0;
+            return AckReport {
+                removed: 0,
+                unknown: ids.to_vec(),
+            };
         };
+        let queued: HashSet<u64> = queue.iter().map(|n| n.id).collect();
+        let unknown = ids
+            .iter()
+            .copied()
+            .filter(|id| !queued.contains(id))
+            .collect();
         let before = queue.len();
-        queue.retain(|n| !ids.contains(&n.id));
-        before - queue.len()
+        queue.retain(|n| !requested.contains(&n.id));
+        AckReport {
+            removed: before - queue.len(),
+            unknown,
+        }
     }
 }
 
@@ -533,9 +559,41 @@ mod tests {
         );
         let ids: Vec<u64> = q.pending("dev", 10).iter().map(|n| n.id).collect();
         assert_eq!(ids, vec![1, 2]);
-        assert_eq!(q.ack("dev", &[2]), 1);
+        assert_eq!(q.ack("dev", &[2]).removed, 1);
         assert_eq!(q.pending("dev", 10).len(), 1);
-        assert_eq!(q.ack("unknown", &[1]), 0);
+        assert_eq!(q.ack("unknown", &[1]).removed, 0);
+    }
+
+    #[test]
+    fn push_queue_ack_reports_unknown_ids() {
+        let mut q = PushQueue::new(5);
+        let n = |id| PushNotification {
+            id,
+            kind: "alert".into(),
+            body: String::new(),
+        };
+        q.enqueue("dev", n(1)).unwrap();
+        q.enqueue("dev", n(2)).unwrap();
+
+        // A typo (99) and an ID never queued are reported; the real ID is removed.
+        let report = q.ack("dev", &[1, 99]);
+        assert_eq!(report.removed, 1);
+        assert_eq!(report.unknown, vec![99]);
+
+        // Acknowledging an already-acked ID removes nothing and reports it as unknown.
+        let again = q.ack("dev", &[1, 2]);
+        assert_eq!(again.removed, 1);
+        assert_eq!(again.unknown, vec![1]);
+
+        // A device with no queue reports every requested ID as unknown.
+        let none = q.ack("nobody", &[7, 8]);
+        assert_eq!(
+            none,
+            AckReport {
+                removed: 0,
+                unknown: vec![7, 8]
+            }
+        );
     }
 
     #[test]
