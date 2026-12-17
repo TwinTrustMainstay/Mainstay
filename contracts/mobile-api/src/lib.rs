@@ -71,6 +71,8 @@ pub enum ContractError {
     ChangeNotFound = 10,
     /// `pull_notifications` was called without a subscription.
     NoSubscription = 11,
+    /// The client was suspended or deregistered by the admin and may not use the API.
+    ClientSuspended = 12,
 }
 
 impl From<SharedContractError> for ContractError {
@@ -150,6 +152,8 @@ enum DataKey {
     Client(Address),
     Subscription(Address),
     Window(Address),
+    /// Set to `true` while a client is suspended, or after it was deregistered.
+    Suspended(Address),
 }
 
 fn bump_instance(env: &Env) {
@@ -199,6 +203,22 @@ fn require_registered(env: &Env, client: &Address) -> Result<ClientInfo, Contrac
         .get(&key)
         .ok_or(ContractError::ClientNotRegistered)?;
     extend_persistent_ttl(env, key);
+    Ok(info)
+}
+
+fn is_suspended(env: &Env, client: &Address) -> bool {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Suspended(client.clone()))
+        .unwrap_or(false)
+}
+
+/// A registered client that is not suspended. Client-facing calls use this.
+fn require_active(env: &Env, client: &Address) -> Result<ClientInfo, ContractError> {
+    let info = require_registered(env, client)?;
+    if is_suspended(env, client) {
+        return Err(ContractError::ClientSuspended);
+    }
     Ok(info)
 }
 
@@ -344,6 +364,10 @@ impl MobileApi {
         api_version: u32,
     ) -> Result<u32, ContractError> {
         client.require_auth();
+        // Suspension and deregistration are admin decisions. Re-registering must not undo them.
+        if is_suspended(&env, &client) {
+            return Err(ContractError::ClientSuspended);
+        }
         if api_version < MIN_API_VERSION {
             return Err(ContractError::UnsupportedApiVersion);
         }
@@ -366,6 +390,59 @@ impl MobileApi {
 
     pub fn get_client(env: Env, client: Address) -> Option<ClientInfo> {
         env.storage().persistent().get(&DataKey::Client(client))
+    }
+
+    /// Removes a client's registration, subscription and rate window. Admin only.
+    ///
+    /// The client is also blocked from registering again until the admin
+    /// lifts the block with `suspend_client(admin, client, false)`. Without
+    /// that block, a lost device could re-register itself.
+    pub fn deregister_client(env: Env, admin: Address, client: Address) -> Result<(), ContractError> {
+        require_admin(&env, &admin)?;
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Client(client.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Subscription(client.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Window(client.clone()));
+        let key = DataKey::Suspended(client.clone());
+        env.storage().persistent().set(&key, &true);
+        extend_persistent_ttl(&env, key);
+        env.events()
+            .publish((soroban_sdk::symbol_short!("CLI_DEREG"), client), ());
+        Ok(())
+    }
+
+    /// Suspends (`suspended = true`) or reinstates (`false`) a client. Admin only.
+    ///
+    /// A suspended client gets `ClientSuspended` from every client call, including
+    /// `sync` and `pull_notifications`. Its registration and subscription are kept,
+    /// so reinstating it restores access without re-onboarding.
+    pub fn suspend_client(
+        env: Env,
+        admin: Address,
+        client: Address,
+        suspended: bool,
+    ) -> Result<(), ContractError> {
+        require_admin(&env, &admin)?;
+        let key = DataKey::Suspended(client.clone());
+        if suspended {
+            env.storage().persistent().set(&key, &true);
+            extend_persistent_ttl(&env, key);
+        } else {
+            env.storage().persistent().remove(&key);
+        }
+        env.events()
+            .publish((soroban_sdk::symbol_short!("CLI_SUSP"), client), suspended);
+        Ok(())
+    }
+
+    /// Whether the client is currently suspended or deregistered.
+    pub fn is_client_suspended(env: Env, client: Address) -> bool {
+        is_suspended(&env, &client)
     }
 
     /// Sets the per-client request budget. Admin only.
@@ -456,7 +533,7 @@ impl MobileApi {
     /// and counts against its rate limit.
     pub fn get_latest_seq(env: Env, client: Address) -> Result<u64, ContractError> {
         client.require_auth();
-        require_registered(&env, &client)?;
+        require_active(&env, &client)?;
         consume_rate_limit(&env, &client)?;
         Ok(latest_seq(&env))
     }
@@ -481,7 +558,7 @@ impl MobileApi {
         limit: u32,
     ) -> Result<SyncPage, ContractError> {
         client.require_auth();
-        require_registered(&env, &client)?;
+        require_active(&env, &client)?;
         consume_rate_limit(&env, &client)?;
         validate_limit(limit)?;
         read_page(&env, since_seq, limit, None, MAX_SCAN_PER_CALL)
@@ -490,7 +567,7 @@ impl MobileApi {
     /// Subscribes the client to a set of change kinds. Replaces any earlier subscription.
     pub fn subscribe(env: Env, client: Address, topics: Vec<Symbol>) -> Result<(), ContractError> {
         client.require_auth();
-        require_registered(&env, &client)?;
+        require_active(&env, &client)?;
         consume_rate_limit(&env, &client)?;
         if topics.is_empty() || topics.len() > MAX_SUBSCRIPTION_TOPICS {
             return Err(ContractError::InvalidTopics);
@@ -507,7 +584,7 @@ impl MobileApi {
 
     pub fn unsubscribe(env: Env, client: Address) -> Result<(), ContractError> {
         client.require_auth();
-        require_registered(&env, &client)?;
+        require_active(&env, &client)?;
         env.storage()
             .persistent()
             .remove(&DataKey::Subscription(client.clone()));
@@ -533,7 +610,7 @@ impl MobileApi {
         limit: u32,
     ) -> Result<SyncPage, ContractError> {
         client.require_auth();
-        require_registered(&env, &client)?;
+        require_active(&env, &client)?;
         consume_rate_limit(&env, &client)?;
         validate_limit(limit)?;
         let topics: Vec<Symbol> = env

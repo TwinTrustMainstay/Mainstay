@@ -377,3 +377,108 @@ fn latest_seq_requires_a_registered_client() {
     client.register_client(&app, &CURRENT_API_VERSION);
     assert_eq!(client.get_latest_seq(&app), 1);
 }
+
+#[test]
+fn suspended_client_is_refused_until_reinstated() {
+    let (env, id, admin) = setup();
+    let client = MobileApiClient::new(&env, &id);
+    let app = Address::generate(&env);
+    client.register_client(&app, &CURRENT_API_VERSION);
+    client.subscribe(&app, &vec![&env, Symbol::new(&env, "maint")]);
+    client.publish_change(&admin, &Symbol::new(&env, "maint"), &1, &hash(&env, 1));
+
+    client.suspend_client(&admin, &app, &true);
+    assert!(client.is_client_suspended(&app));
+    assert_eq!(
+        client.try_sync(&app, &0, &10),
+        Err(Ok(ContractError::ClientSuspended))
+    );
+    assert_eq!(
+        client.try_pull_notifications(&app, &0, &10),
+        Err(Ok(ContractError::ClientSuspended))
+    );
+    assert_eq!(
+        client.try_get_latest_seq(&app),
+        Err(Ok(ContractError::ClientSuspended))
+    );
+    // Re-registering must not clear a suspension.
+    assert_eq!(
+        client.try_register_client(&app, &CURRENT_API_VERSION),
+        Err(Ok(ContractError::ClientSuspended))
+    );
+
+    client.suspend_client(&admin, &app, &false);
+    assert!(!client.is_client_suspended(&app));
+    assert_eq!(client.sync(&app, &0, &10).changes.len(), 1);
+    assert_eq!(client.pull_notifications(&app, &0, &10).changes.len(), 1);
+}
+
+#[test]
+fn deregister_removes_access_and_blocks_reregistration() {
+    let (env, id, admin) = setup();
+    let client = MobileApiClient::new(&env, &id);
+    let app = Address::generate(&env);
+    client.register_client(&app, &CURRENT_API_VERSION);
+    client.subscribe(&app, &vec![&env, Symbol::new(&env, "maint")]);
+
+    client.deregister_client(&admin, &app);
+
+    assert!(client.get_client(&app).is_none());
+    assert!(client.get_subscription(&app).is_none());
+    assert!(client.is_client_suspended(&app));
+    assert_eq!(
+        client.try_sync(&app, &0, &10),
+        Err(Ok(ContractError::ClientNotRegistered))
+    );
+    // A lost device cannot restore its own access by registering again.
+    assert_eq!(
+        client.try_register_client(&app, &CURRENT_API_VERSION),
+        Err(Ok(ContractError::ClientSuspended))
+    );
+
+    // The admin can re-onboard the client on purpose.
+    client.suspend_client(&admin, &app, &false);
+    client.register_client(&app, &CURRENT_API_VERSION);
+    assert!(client.get_client(&app).is_some());
+}
+
+#[test]
+fn only_admin_can_deregister_or_suspend() {
+    let (env, id, _admin) = setup();
+    let client = MobileApiClient::new(&env, &id);
+    let app = Address::generate(&env);
+    client.register_client(&app, &CURRENT_API_VERSION);
+    let other = Address::generate(&env);
+
+    assert!(client.try_deregister_client(&other, &app).is_err());
+    assert!(client.try_suspend_client(&other, &app, &true).is_err());
+    assert!(!client.is_client_suspended(&app));
+    assert!(client.get_client(&app).is_some());
+}
+
+#[test]
+fn suspend_and_deregister_emit_events() {
+    use soroban_sdk::testutils::Events;
+    use soroban_sdk::TryFromVal;
+
+    let (env, id, admin) = setup();
+    let client = MobileApiClient::new(&env, &id);
+    let app = Address::generate(&env);
+    client.register_client(&app, &CURRENT_API_VERSION);
+
+    let has_event = |name: &str| {
+        let target = Symbol::new(&env, name);
+        env.events().all().iter().any(|(addr, t, _)| {
+            addr == id
+                && t.get(0)
+                    .and_then(|v| Symbol::try_from_val(&env, &v).ok())
+                    .map(|s| s == target)
+                    .unwrap_or(false)
+        })
+    };
+
+    client.suspend_client(&admin, &app, &true);
+    assert!(has_event("CLI_SUSP"));
+    client.deregister_client(&admin, &app);
+    assert!(has_event("CLI_DEREG"));
+}

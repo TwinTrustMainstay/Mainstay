@@ -39,6 +39,22 @@ shows platform activity to anyone who reads it. The call therefore requires
 a registered client. It also counts against that client's rate limit, the same
 as `sync`. Unregistered callers get `ClientNotRegistered`.
 
+## Revocation
+
+The admin can cut off a client that is lost or compromised:
+
+- `suspend_client(admin, client, true)` blocks every client call with
+  `ClientSuspended`, including `sync`, `pull_notifications`, `subscribe`,
+  `unsubscribe`, `get_latest_seq` and re-registration. The registration and
+  subscription are kept. `suspend_client(admin, client, false)` reinstates it.
+- `deregister_client(admin, client)` removes the registration, subscription
+  and rate window, and blocks re-registration. Without that block, a lost device
+  could register itself again. Only an admin can lift it, with
+  `suspend_client(admin, client, false)`, and then the client must register again.
+
+Both emit an event (`CLI_SUSP` with the new flag, `CLI_DEREG`) so operators can
+audit access changes. `is_client_suspended` reports the current state.
+
 ## Payload size
 
 `ChangeRecord` holds only `seq`, `kind`, `asset_id`, a 32-byte `payload_hash`,
