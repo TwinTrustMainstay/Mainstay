@@ -460,7 +460,8 @@ impl Timestamping {
     ) -> Result<(), ContractError> {
         let record_key = DataKey::Record(record_id);
         let pruned_key = DataKey::Pruned(record_id);
-        if env.storage().persistent().has(&record_key) || env.storage().persistent().has(&pruned_key)
+        if env.storage().persistent().has(&record_key)
+            || env.storage().persistent().has(&pruned_key)
         {
             return Err(ContractError::RecordExists);
         }

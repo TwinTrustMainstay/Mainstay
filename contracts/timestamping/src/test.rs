@@ -398,7 +398,13 @@ fn records_and_authorities_outlive_the_default_ttl() {
     let hash = [9u8; 32];
     let ts = NOW - 60;
     let sig = sign(&c.tsa, &c.env, TSA_DOMAIN, 42, &hash, ts);
-    client.submit_timestamp(&42, &BytesN::from_array(&c.env, &hash), &ts, &c.tsa_pub, &sig);
+    client.submit_timestamp(
+        &42,
+        &BytesN::from_array(&c.env, &hash),
+        &ts,
+        &c.tsa_pub,
+        &sig,
+    );
 
     let (record_ttl, authority_ttl) = c.env.as_contract(&c.id, || {
         (
@@ -419,11 +425,12 @@ fn records_and_authorities_outlive_the_default_ttl() {
     );
 
     // Move the ledger well past the default window. Both entries must still be readable.
-    c.env
-        .ledger()
-        .with_mut(|l| l.sequence_number += 1_000_000);
+    c.env.ledger().with_mut(|l| l.sequence_number += 1_000_000);
     assert_eq!(client.get_timestamped_record(&42).created_at, ts);
-    assert_eq!(client.get_authority(&c.tsa_pub).valid_until, NOW + TEN_YEARS);
+    assert_eq!(
+        client.get_authority(&c.tsa_pub).valid_until,
+        NOW + TEN_YEARS
+    );
     client.refresh_record_ttl(&42);
     client.refresh_authority_ttl(&c.tsa_pub);
 }
