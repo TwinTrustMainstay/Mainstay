@@ -406,7 +406,7 @@ The `governance` contract implements voting shares, proposals, quorum-based voti
 | 5 | `AuthorityAlreadyExists` | An authority with this key is already registered, including a revoked one. |
 | 6 | `AuthorityRevoked` | The authority has been revoked and can no longer attest. |
 | 7 | `AuthorityExpired` | The attested time is past the authority's validity window. |
-| 8 | `RecordExists` | A timestamp is already recorded for this record id. |
+| 8 | `RecordExists` | A timestamp is already recorded for this record id, or the id was pruned and cannot be reused. |
 | 9 | `RecordNotFound` | No timestamp record exists for this id. |
 | 10 | `FutureTimestamp` | The attested time is more than `MAX_CLOCK_SKEW_SECS` (300 s) ahead of the ledger clock. |
 | 11 | `StaleRenewal` | A renewal's time is not later than the record's latest timestamp. |
@@ -415,6 +415,8 @@ The `governance` contract implements voting shares, proposals, quorum-based voti
 | 14 | `InvalidAuthorityValidity` | The authority's validity end is not in the future. |
 | 15 | `HistoryFull` | The authority history has reached `MAX_HISTORY_ENTRIES` (200). |
 | 16 | `InvalidRevocationTime` | A revocation was set to take effect in the future. |
+| 17 | `RecordNotPrunable` | `prune_record` was called before the record's validity and grace period (`expires_at` + grace) had both passed. |
+| 18 | `InvalidGrace` | The grace period is outside the allowed range (30 days to the maximum validity period). |
 
 
 - **`AuthorityExpired`** – the TSA key's window has ended. Renew the authority (`renew_authority`) or use a current key.
