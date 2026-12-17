@@ -1,5 +1,7 @@
 //! Typed client helpers for Mainstay Soroban contracts.
 
+pub mod resilience;
+
 use asset_registry_bindings::AssetRegistryBindings;
 use engineer_registry_bindings::EngineerRegistryBindings;
 use lending_bindings::LendingBindings;
