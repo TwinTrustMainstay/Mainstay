@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Mobile API (`contracts/mobile-api`)
+- Added a `mobile_sync_fuzz` fuzz target for the sync cursor. It checks that `next_seq` never moves backwards and never exceeds `latest_seq` (closes [#2152](https://github.com/TwinTrustMainstay/Mainstay/issues/2152))
+- Fixed: a `sync` or `pull_notifications` cursor past `latest_seq` now returns `ChangeNotFound` instead of a `next_seq` beyond the head (closes [#2152](https://github.com/TwinTrustMainstay/Mainstay/issues/2152))
+- Changed: `get_latest_seq` now takes the client address and requires a registered client. The call counts against the rate limit (closes [#2153](https://github.com/TwinTrustMainstay/Mainstay/issues/2153))
+- Added admin-only `suspend_client` (with reinstatement) and `deregister_client`, plus `is_client_suspended`. Suspended and deregistered clients get `ClientSuspended` (code 12) and cannot re-register until reinstated. Emits `CLI_SUSP` and `CLI_DEREG` (closes [#2154](https://github.com/TwinTrustMainstay/Mainstay/issues/2154))
+- Fixed: `set_rate_limit` now restarts every client's rate window under the new limit, so a tightened limit applies immediately. `RateWindow` gained an `epoch` field, so windows from earlier deployments need a reset before upgrade (closes [#2155](https://github.com/TwinTrustMainstay/Mainstay/issues/2155))
+
 ### Bridge and Marketplace contracts
 - Added the `bridge` contract (`contracts/bridge`): chain registration and per-chain transfer/address constraints, token allowlists, outbound token locking with destination nonces, M-of-N relayer-attested inbound releases with confirmation and replay checks, rolling outflow limits, and hash-time-locked atomic swaps (`create_swap`, `claim_swap`, and `refund_swap`).
 - The `marketplace` contract (`contracts/marketplace`) is also documented in this release's Added entries below: dynamic maintenance pricing, price history and elasticity, open and sealed-bid auctions, credential-gated bidding, winner selection, and dispute handling.

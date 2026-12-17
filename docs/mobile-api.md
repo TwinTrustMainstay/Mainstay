@@ -1,5 +1,7 @@
 # Mobile API (`contracts/mobile-api`)
 
+> **Last updated:** 2026-12-17 · **Doc version:** 0.1.0
+
 Mobile clients need to stay in sync with on-chain state without holding a
 connection to the chain. The `mobile-api` contract provides the on-chain part of
 that: a bounded change feed, cursor-based sync, topic subscriptions, rate limits,
