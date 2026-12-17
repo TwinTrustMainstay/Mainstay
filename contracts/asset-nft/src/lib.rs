@@ -64,6 +64,8 @@ pub enum ContractError {
     InvalidScore = 15,
     /// The metadata URI is longer than `MAX_URI_LEN` bytes (issue #2136).
     InvalidUri = 16,
+    /// The NFT already has an active listing. Cancel it before listing again (issue #2139).
+    AlreadyListed = 17,
 }
 
 /// The slice of the asset registry this contract depends on.
@@ -417,9 +419,13 @@ impl AssetNft {
         if token.owner != owner {
             panic_with_error!(&env, ContractError::NotTokenOwner);
         }
+        // Replacing a listing would change the price under a buyer who is reading it (#2139).
+        let key = DataKey::Listing(token_id);
+        if env.storage().persistent().has(&key) {
+            panic_with_error!(&env, ContractError::AlreadyListed);
+        }
         ensure_asset_unlocked(&env, token.asset_id);
 
-        let key = DataKey::Listing(token_id);
         env.storage().persistent().set(
             &key,
             &Listing {

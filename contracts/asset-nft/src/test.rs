@@ -695,3 +695,38 @@ fn exact_royalty_is_not_rounded() {
     assert_eq!(ctx.payments.balance(&creator), 20);
     assert_eq!(ctx.payments.balance(&reseller), 180);
 }
+
+#[test]
+#[should_panic(expected = "Error(Contract, #17)")]
+fn second_listing_is_rejected() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
+    ctx.client.list_for_sale(&alice, &token_id, &500);
+    ctx.client.list_for_sale(&alice, &token_id, &900);
+}
+
+#[test]
+fn second_listing_does_not_change_existing_price() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
+    ctx.client.list_for_sale(&alice, &token_id, &500);
+
+    let _ = ctx.client.try_list_for_sale(&alice, &token_id, &900);
+    assert_eq!(ctx.client.get_listing(&token_id).unwrap().price, 500);
+}
+
+#[test]
+fn relisting_after_cancel_is_allowed() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
+    ctx.client.list_for_sale(&alice, &token_id, &500);
+    ctx.client.cancel_listing(&alice, &token_id);
+    ctx.client.list_for_sale(&alice, &token_id, &900);
+    assert_eq!(ctx.client.get_listing(&token_id).unwrap().price, 900);
+}

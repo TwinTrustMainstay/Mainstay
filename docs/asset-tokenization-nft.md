@@ -12,6 +12,9 @@ Tracking issue: #1736. Contract: `contracts/asset-nft`.
   maintenance count from the asset registry. `synced_at` records the last sync.
 - **Listings.** The owner lists an NFT at a price in the payment token. `cancel_listing` removes
   it. A listed NFT cannot be transferred until delisted, so a sale can't race a transfer.
+  An NFT holds at most one listing: a second `list_for_sale` fails with `AlreadyListed` (error
+  #17) and leaves the existing price unchanged. To change the price, cancel and relist (issue
+  #2139).
 - **Sales.** `buy` pays the seller and transfers the NFT in one call. Owners cannot buy their own
   listing.
 - **Royalties (issues #2137, #2138).** The creator (original minter) earns a royalty on resales,
