@@ -403,7 +403,14 @@ impl EngineerBond {
 
         env.events().publish(
             (symbol_short!("disp_opn"),),
-            (engineer, bond.dispute_count, admin, reason, evidence_hash, claimed_amount),
+            (
+                engineer,
+                bond.dispute_count,
+                admin,
+                reason,
+                evidence_hash,
+                claimed_amount,
+            ),
         );
         bond.dispute_count
     }
@@ -515,10 +522,8 @@ impl EngineerBond {
             bond.dispute_open = false;
             bond.dispute_opened_at = 0;
             record(&env, &engineer, EventKind::DisputeTimedOut, 0);
-            env.events().publish(
-                (symbol_short!("disp_tmo"),),
-                (engineer.clone(), dispute.id),
-            );
+            env.events()
+                .publish((symbol_short!("disp_tmo"),), (engineer.clone(), dispute.id));
         }
         if amount > bond.staked {
             panic_with_error!(&env, ContractError::InsufficientBond);

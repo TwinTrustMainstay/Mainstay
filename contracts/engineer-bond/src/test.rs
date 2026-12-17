@@ -433,7 +433,13 @@ fn run_random_sequence(seed: u64, steps: u32) {
                 let _ = ctx.client.try_record_performance(&ctx.admin, eng, &good);
             }
             4 => {
-                let _ = ctx.client.try_open_dispute(&ctx.admin, eng, &String::from_str(&env, "random"), &BytesN::from_array(&env, &[1u8; 32]), &TEST_CLAIM);
+                let _ = ctx.client.try_open_dispute(
+                    &ctx.admin,
+                    eng,
+                    &String::from_str(&env, "random"),
+                    &BytesN::from_array(&env, &[1u8; 32]),
+                    &TEST_CLAIM,
+                );
             }
             _ => {
                 let outcome = if rng.below(2) == 0 {
@@ -628,7 +634,13 @@ fn open_dispute_rejects_engineer_without_bond() {
     let eng = Address::generate(&env);
     assert!(ctx
         .client
-        .try_open_dispute(&ctx.admin, &eng, &test_reason(&env), &test_evidence(&env), &TEST_CLAIM)
+        .try_open_dispute(
+            &ctx.admin,
+            &eng,
+            &test_reason(&env),
+            &test_evidence(&env),
+            &TEST_CLAIM
+        )
         .is_err());
     let exists = env.as_contract(&ctx.contract_id, || {
         env.storage()
@@ -792,9 +804,7 @@ fn admin_resolution_still_records_resolved_not_timed_out() {
         DisputeOutcome::Dismissed
     );
     let history = ctx.client.get_history(&eng);
-    assert!(history
-        .iter()
-        .all(|e| e.kind != EventKind::DisputeTimedOut));
+    assert!(history.iter().all(|e| e.kind != EventKind::DisputeTimedOut));
 }
 
 #[test]
@@ -939,10 +949,7 @@ fn existing_bond_still_cannot_leave_dust_below_its_own_floor() {
     ctx.client.set_min_bond(&ctx.admin, &400);
 
     // Remaining 50 is below the original floor of 100, so this is rejected.
-    assert!(ctx
-        .client
-        .try_withdraw_bond(&eng, &450)
-        .is_err());
+    assert!(ctx.client.try_withdraw_bond(&eng, &450).is_err());
     // Withdrawing everything is still allowed.
     ctx.client.withdraw_bond(&eng, &500);
     assert_eq!(ctx.client.get_bond(&eng).staked, 0);
