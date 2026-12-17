@@ -431,3 +431,31 @@ fn non_admin_cannot_update_severity() {
     let intruder = Address::generate(&env);
     client.update_severity(&intruder, &id, &Severity::Sev1);
 }
+
+#[test]
+fn first_resolved_at_is_kept_across_reopen() {
+    let env = Env::default();
+    let (client, admin) = setup(&env);
+    let id = open(&env, &client, Severity::Sev3);
+    assert_eq!(client.get_incident(&id).first_resolved_at, 0);
+
+    env.ledger().set_timestamp(5_000);
+    client.update_status(&admin, &id, &Status::Mitigated);
+    client.update_status(&admin, &id, &Status::Resolved);
+    let resolved = client.get_incident(&id);
+    assert_eq!(resolved.first_resolved_at, 5_000);
+    assert_eq!(resolved.resolved_at, 5_000);
+
+    env.ledger().set_timestamp(9_000);
+    client.reopen_incident(&admin, &id, &String::from_str(&env, "Regression found"));
+    let reopened = client.get_incident(&id);
+    assert_eq!(reopened.first_resolved_at, 5_000);
+    assert_eq!(reopened.resolved_at, 0);
+
+    env.ledger().set_timestamp(12_000);
+    client.update_status(&admin, &id, &Status::Resolved);
+    let again = client.get_incident(&id);
+    assert_eq!(again.first_resolved_at, 5_000);
+    assert_eq!(again.resolved_at, 12_000);
+    assert_eq!(again.reopen_count, 1);
+}

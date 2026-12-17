@@ -85,8 +85,13 @@ pub struct Incident {
     pub status: Status,
     pub reporter: Address,
     pub opened_at: u64,
-    /// Ledger timestamp when the incident reached `Resolved`; `0` while unresolved.
+    /// Ledger timestamp of the most recent transition to `Resolved`; `0` while unresolved.
+    /// A reopen clears it, and the next resolution sets it again.
     pub resolved_at: u64,
+    /// Ledger timestamp of the first transition to `Resolved`; `0` until then. A reopen
+    /// never changes it. MTTR metrics use this value, so reopened incidents are not
+    /// measured as if they were resolved only at their final resolution.
+    pub first_resolved_at: u64,
     /// Root cause from the postmortem; empty until recorded.
     pub root_cause: String,
     /// Number of times a resolved incident has been reopened.
@@ -217,6 +222,7 @@ impl IncidentManagement {
             reporter: reporter.clone(),
             opened_at: now,
             resolved_at: 0,
+            first_resolved_at: 0,
             root_cause: String::from_str(&env, ""),
             reopen_count: 0,
         };
@@ -257,7 +263,13 @@ impl IncidentManagement {
         }
 
         if status == Status::Resolved {
-            incident.resolved_at = env.ledger().timestamp();
+            let now = env.ledger().timestamp();
+            incident.resolved_at = now;
+            // An incident can only be resolved for the first time before any reopen, so
+            // `reopen_count == 0` identifies the first resolution without a sentinel value.
+            if incident.reopen_count == 0 {
+                incident.first_resolved_at = now;
+            }
         }
         incident.status = status;
         save_incident(&env, &incident);
