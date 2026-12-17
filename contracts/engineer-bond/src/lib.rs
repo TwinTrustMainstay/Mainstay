@@ -39,6 +39,12 @@ pub const MAX_HISTORY: u32 = 50;
 /// Maximum length in bytes of a dispute reason.
 pub const MAX_REASON_LEN: u32 = 256;
 
+/// Schema version written into every [`BondEvent`]. Indexers read it to choose the decoder.
+///
+/// Bump it when the layout or meaning of a history entry changes. Old entries keep the version
+/// they were written with, so decoders must handle every version they can still encounter.
+pub const HISTORY_SCHEMA_VERSION: u32 = 1;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -136,6 +142,8 @@ pub struct Dispute {
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BondEvent {
+    /// Layout version of this entry. See [`HISTORY_SCHEMA_VERSION`].
+    pub schema_version: u32,
     pub kind: EventKind,
     pub amount: i128,
     pub timestamp: u64,
@@ -258,6 +266,7 @@ fn record(env: &Env, engineer: &Address, kind: EventKind, amount: i128) {
         );
     }
     history.push_back(BondEvent {
+        schema_version: HISTORY_SCHEMA_VERSION,
         kind,
         amount,
         timestamp: env.ledger().timestamp(),

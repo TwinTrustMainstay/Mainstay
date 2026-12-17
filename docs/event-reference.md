@@ -15,10 +15,11 @@ This reference guide provides a comprehensive overview of all smart contract eve
 5. [Lending Contract Events](#lending-contract-events)
 6. [Bridge Contract Events](#bridge-contract-events)
 7. [Insurance Pool Contract Events](#insurance-pool-contract-events)
-8. [Parsing Event Data](#parsing-event-data)
+8. [EngineerBond Contract Events](#engineerbond-contract-events)
+9. [Parsing Event Data](#parsing-event-data)
    - [TypeScript Parsing Example](#typescript-parsing-example)
    - [Rust Event Parsing Example](#rust-event-parsing-example)
-9. [Subscription & Indexing Strategies](#subscription--indexing-strategies)
+10. [Subscription & Indexing Strategies](#subscription--indexing-strategies)
 
 ---
 
@@ -350,6 +351,53 @@ Emitted after a provider's shares are burned and the provider receives their pro
 - **Data**: `(provider: Address, amount: i128, shares: i128)`
 - **Emission Conditions**: Emitted by `withdraw_capital` after the provider's share balance and pool totals are updated and the token transfer succeeds.
 - **Use Cases**: Reconcile capital outflows, track provider withdrawals, and update pool liquidity analytics.
+
+## EngineerBond Contract Events
+
+The `EngineerBond` contract holds engineer performance bonds. Its events are listed below.
+Pause and unpause also emit events, so an indexer can alert when the contract is halted.
+
+| Symbol | Emitted by | Topics | Data |
+|--------|------------|--------|------|
+| `bond_post` | `post_bond` | `(Symbol("bond_post"))` | `(engineer: Address, amount: i128)` |
+| `bond_slsh` | `slash` | `(Symbol("bond_slsh"))` | `(engineer: Address, amount: i128)` |
+| `bond_wdrw` | `withdraw_bond` | `(Symbol("bond_wdrw"))` | `(engineer: Address, amount: i128)` |
+| `disp_opn` | `open_dispute` | `(Symbol("disp_opn"))` | `(engineer: Address, dispute_id: u32, admin: Address, reason: String, evidence_hash: BytesN<32>)` |
+| `bond_disp` | `resolve_dispute` | `(Symbol("bond_disp"))` | `(engineer: Address, dispute_id: u32, outcome: DisputeOutcome)` |
+| `bond_trnc` | history cap reached on any write | `(Symbol("bond_trnc"))` | `(engineer: Address, dropped_kind: EventKind)` |
+| `bond_pau` | `pause` | `(Symbol("bond_pau"))` | `(admin: Address, timestamp: u64)` |
+| `bond_unp` | `unpause` | `(Symbol("bond_unp"))` | `(admin: Address, timestamp: u64)` |
+
+Each event's topic is only its symbol. The engineer address is in the data, so filter on the
+symbol and then read the engineer from the data. The `bond_trnc` event fires when a write drops
+the oldest history entry.
+
+### Decoding bond history
+
+`get_history` and `get_history_page` return `BondEvent` entries, oldest first. Each entry has:
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `schema_version` | `u32` | Layout version of this entry. Currently `1`. |
+| `kind` | `EventKind` | What happened. See the table below. |
+| `amount` | `i128` | Token amount for `Posted`, `Slashed` and `Withdrawn`. `0` otherwise. |
+| `timestamp` | `u64` | Ledger timestamp when the entry was recorded. |
+
+`EventKind` values are fixed `u32` discriminants: `Posted = 0`, `Slashed = 1`, `Withdrawn = 2`,
+`GoodJob = 3`, `PoorJob = 4`, `DisputeOpened = 5`, `DisputeResolved = 6`.
+
+Decoding rules:
+
+1. Read `schema_version` before reading any other field. Choose the decoder from that value.
+2. Version `1` is the layout above. Treat an unknown `kind` as unknown data, not as an error.
+   Newer kinds may be added later under a new schema version.
+3. Entries are never rewritten. An entry keeps the `schema_version` it was written with, so
+   old and new entries can sit in the same history. Do not assume one version per engineer.
+4. `get_history_dropped` counts entries removed by the 50-entry cap. Entries removed this way
+   are gone from history, so a complete index must be built from `bond_*` events, not from
+   history alone.
+
+---
 
 ## Parsing Event Data
 

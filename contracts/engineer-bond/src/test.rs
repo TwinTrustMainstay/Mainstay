@@ -1,8 +1,8 @@
 #![cfg(test)]
 
 use crate::{
-    DisputeOutcome, EngineerBond, EngineerBondClient, EventKind, DISPUTE_TIMEOUT_SECS, MAX_HISTORY,
-    MAX_REASON_LEN, RECOVERY_STREAK,
+    DisputeOutcome, EngineerBond, EngineerBondClient, EventKind, DISPUTE_TIMEOUT_SECS,
+    HISTORY_SCHEMA_VERSION, MAX_HISTORY, MAX_REASON_LEN, RECOVERY_STREAK,
 };
 use soroban_sdk::{
     testutils::{Address as _, Ledger as _},
@@ -878,4 +878,24 @@ fn history_page_for_unknown_engineer_is_empty() {
     let ctx = setup(&env, 0);
     let stranger = Address::generate(&env);
     assert!(ctx.client.get_history_page(&stranger, &0, &10).is_empty());
+}
+
+#[test]
+fn every_history_entry_carries_the_schema_version() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &100);
+    ctx.client.record_performance(&ctx.admin, &eng, &false);
+    let dispute_id = open_test_dispute(&ctx, &eng);
+    ctx.client
+        .resolve_dispute(&ctx.admin, &eng, &DisputeOutcome::Dismissed);
+    ctx.client.slash(&ctx.admin, &eng, &10, &Some(dispute_id));
+
+    let history = ctx.client.get_history(&eng);
+    assert_eq!(history.len(), 5);
+    for event in history.iter() {
+        assert_eq!(event.schema_version, HISTORY_SCHEMA_VERSION);
+    }
+    assert_eq!(HISTORY_SCHEMA_VERSION, 1);
 }
