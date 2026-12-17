@@ -484,10 +484,10 @@ fn resale_pays_creator_royalty() {
     let reseller = Address::generate(&env);
     let buyer = Address::generate(&env);
     ctx.payment_minter.mint(&buyer, &1_000);
+    ctx.client.set_royalty_bps(&ctx.admin, &1_000);
     let token_id = ctx.client.mint(&ctx.admin, &7, &creator, &uri(&env));
     ctx.client.transfer(&creator, &reseller, &token_id);
 
-    ctx.client.set_royalty_bps(&ctx.admin, &1_000);
     ctx.client.list_for_sale(&reseller, &token_id, &500);
     ctx.client.buy(&buyer, &token_id);
 
@@ -505,8 +505,8 @@ fn creator_selling_own_nft_receives_full_price() {
     let creator = Address::generate(&env);
     let buyer = Address::generate(&env);
     ctx.payment_minter.mint(&buyer, &1_000);
-    let token_id = ctx.client.mint(&ctx.admin, &7, &creator, &uri(&env));
     ctx.client.set_royalty_bps(&ctx.admin, &1_000);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &creator, &uri(&env));
 
     ctx.client.list_for_sale(&creator, &token_id, &500);
     ctx.client.buy(&buyer, &token_id);
@@ -588,4 +588,53 @@ fn mint_rejects_uri_over_limit() {
     let alice = Address::generate(&env);
     let long_uri = String::from_bytes(&env, &[b'a'; MAX_URI_LEN as usize + 1]);
     ctx.client.mint(&ctx.admin, &7, &alice, &long_uri);
+}
+
+#[test]
+fn royalty_change_does_not_affect_existing_tokens() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let creator = Address::generate(&env);
+    let reseller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    ctx.payment_minter.mint(&buyer, &1_000);
+
+    // Minted at 10%.
+    ctx.client.set_royalty_bps(&ctx.admin, &1_000);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &creator, &uri(&env));
+    ctx.client.transfer(&creator, &reseller, &token_id);
+
+    // Admin raises the global rate to 20% after the token was minted.
+    ctx.client.set_royalty_bps(&ctx.admin, &2_000);
+    assert_eq!(ctx.client.get_token(&token_id).royalty_bps, 1_000);
+
+    ctx.client.list_for_sale(&reseller, &token_id, &500);
+    ctx.client.buy(&buyer, &token_id);
+
+    // The resale still pays the rate the token was minted with: 10% of 500.
+    assert_eq!(ctx.payments.balance(&creator), 50);
+    assert_eq!(ctx.payments.balance(&reseller), 450);
+}
+
+#[test]
+fn token_minted_after_rate_change_uses_new_rate() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let creator = Address::generate(&env);
+    let reseller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    ctx.payment_minter.mint(&buyer, &1_000);
+
+    ctx.client.set_royalty_bps(&ctx.admin, &1_000);
+    ctx.client.set_royalty_bps(&ctx.admin, &2_000);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &creator, &uri(&env));
+    ctx.client.transfer(&creator, &reseller, &token_id);
+    assert_eq!(ctx.client.get_token(&token_id).royalty_bps, 2_000);
+
+    ctx.client.list_for_sale(&reseller, &token_id, &500);
+    ctx.client.buy(&buyer, &token_id);
+
+    // 20% of 500.
+    assert_eq!(ctx.payments.balance(&creator), 100);
+    assert_eq!(ctx.payments.balance(&reseller), 400);
 }

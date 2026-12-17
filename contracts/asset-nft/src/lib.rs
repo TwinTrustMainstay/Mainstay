@@ -95,6 +95,9 @@ pub struct AssetToken {
     pub maintenance_count: u32,
     /// Ledger timestamp of the last metadata sync.
     pub synced_at: u64,
+    /// Resale royalty in basis points, fixed when the NFT is minted. Later changes to the
+    /// contract-wide rate do not apply to this token (issue #2137).
+    pub royalty_bps: u32,
 }
 
 #[contracttype]
@@ -131,7 +134,8 @@ pub enum DataKey {
     AssetRegistry,
     /// Original minter of a token, paid royalties on resales.
     Creator(u64),
-    /// Royalty on resales, in basis points. Stored in instance storage.
+    /// Royalty applied to NFTs minted from now on, in basis points. Stored in instance storage.
+    /// Existing tokens keep the rate they were minted with (issue #2137).
     RoyaltyBps,
 }
 
@@ -292,6 +296,11 @@ impl AssetNft {
 
         let id: u64 = env.storage().instance().get(&DataKey::NextId).unwrap_or(1);
         let now = env.ledger().timestamp();
+        let royalty_bps: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::RoyaltyBps)
+            .unwrap_or(0);
         let token = AssetToken {
             id,
             asset_id,
@@ -300,6 +309,7 @@ impl AssetNft {
             collateral_score: 0,
             maintenance_count: 0,
             synced_at: now,
+            royalty_bps,
         };
         save_token(&env, &token);
 
@@ -446,21 +456,16 @@ impl AssetNft {
             .get(&DataKey::PaymentToken)
             .unwrap_or_else(|| panic_with_error!(&env, ContractError::NotInitialized));
         let token_client = token::Client::new(&env, &payment);
-        let royalty_bps: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::RoyaltyBps)
-            .unwrap_or(0);
         let creator: Address = env
             .storage()
             .persistent()
             .get(&DataKey::Creator(token_id))
             .unwrap_or_else(|| panic_with_error!(&env, ContractError::TokenNotFound));
         // The creator only earns a royalty on resales; a creator selling their own NFT is paid in full.
-        let royalty = if creator != listing.seller && royalty_bps > 0 {
+        let royalty = if creator != listing.seller && token.royalty_bps > 0 {
             listing
                 .price
-                .checked_mul(royalty_bps as i128)
+                .checked_mul(token.royalty_bps as i128)
                 .unwrap_or_else(|| panic_with_error!(&env, ContractError::InvalidPrice))
                 / 10_000
         } else {
