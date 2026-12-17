@@ -297,7 +297,7 @@ pub enum CallError<E> {
     Failed(E),
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct IdGen(u64);
 
 impl IdGen {
@@ -307,24 +307,103 @@ impl IdGen {
     }
 }
 
+#[derive(Debug)]
 struct ServiceState {
     breaker: CircuitBreaker,
     bucket: TokenBucket,
 }
 
+/// Default number of spans kept between calls to [`ServiceMesh::take_spans`].
+pub const DEFAULT_SPAN_CAPACITY: usize = 1_024;
+
+/// Bounded buffer of spans waiting to be drained.
+///
+/// When the buffer is full, new spans are dropped and counted. Spans already
+/// buffered are kept, so the oldest part of a trace survives an undrained mesh.
+#[derive(Debug)]
+struct SpanBuffer {
+    spans: Vec<SpanRecord>,
+    capacity: usize,
+    dropped: u64,
+}
+
+impl SpanBuffer {
+    fn new(capacity: usize) -> Self {
+        Self {
+            spans: Vec::new(),
+            capacity,
+            dropped: 0,
+        }
+    }
+
+    fn push(&mut self, span: SpanRecord) {
+        if self.spans.len() < self.capacity {
+            self.spans.push(span);
+        } else {
+            self.dropped = self.dropped.saturating_add(1);
+        }
+    }
+
+    fn take(&mut self) -> Vec<SpanRecord> {
+        std::mem::take(&mut self.spans)
+    }
+}
+
+/// A snapshot of a mesh's health and telemetry buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeshStatus {
+    /// Number of registered services.
+    pub services: usize,
+    /// Spans waiting for [`ServiceMesh::take_spans`].
+    pub buffered_spans: usize,
+    /// Maximum number of buffered spans.
+    pub span_capacity: usize,
+    /// Spans dropped because the buffer was full, since the mesh was created.
+    /// Draining the buffer does not reset this count.
+    pub dropped_spans: u64,
+}
+
 /// Routes calls to services with retry, circuit breaking, rate limiting, and tracing.
-#[derive(Default)]
+#[derive(Debug)]
 pub struct ServiceMesh {
     configs: HashMap<String, ServiceConfig>,
     states: HashMap<String, ServiceState>,
-    spans: Vec<SpanRecord>,
+    spans: SpanBuffer,
     ids: IdGen,
 }
 
+impl Default for ServiceMesh {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ServiceMesh {
-    /// Creates an empty mesh.
+    /// Creates an empty mesh that buffers up to [`DEFAULT_SPAN_CAPACITY`] spans.
     pub fn new() -> Self {
-        Self::default()
+        Self::with_span_capacity(DEFAULT_SPAN_CAPACITY)
+    }
+
+    /// Creates an empty mesh that buffers up to `span_capacity` spans between
+    /// drains. Spans beyond that are dropped and counted in [`MeshStatus`].
+    pub fn with_span_capacity(span_capacity: usize) -> Self {
+        Self {
+            configs: HashMap::new(),
+            states: HashMap::new(),
+            spans: SpanBuffer::new(span_capacity),
+            ids: IdGen::default(),
+        }
+    }
+
+    /// Reports the number of services, the span buffer's fill level, and the
+    /// number of spans dropped so far.
+    pub fn status(&self) -> MeshStatus {
+        MeshStatus {
+            services: self.configs.len(),
+            buffered_spans: self.spans.spans.len(),
+            span_capacity: self.spans.capacity,
+            dropped_spans: self.spans.dropped,
+        }
     }
 
     /// Registers a service. `now_ms` starts its rate limiter.
@@ -351,9 +430,10 @@ impl ServiceMesh {
         self.states.get(service).map(|s| s.breaker.state())
     }
 
-    /// Returns and clears the spans recorded so far.
+    /// Returns and clears the spans recorded so far. Spans dropped because the
+    /// buffer was full are not returned; see [`MeshStatus::dropped_spans`].
     pub fn take_spans(&mut self) -> Vec<SpanRecord> {
-        std::mem::take(&mut self.spans)
+        self.spans.take()
     }
 
     /// Calls `op` on `service`.
@@ -808,5 +888,54 @@ mod tests {
         let mut mesh = ServiceMesh::new();
         mesh.register("svc", config(), 0).unwrap();
         assert!(mesh.register("svc", config(), 0).is_err());
+    }
+
+    #[test]
+    fn span_buffer_is_bounded_and_counts_dropped_spans() {
+        let mut mesh = ServiceMesh::with_span_capacity(2);
+        mesh.register("svc", config(), 0).unwrap();
+        let clock = || 0;
+        for _ in 0..5 {
+            let _: Result<(), CallError<()>> =
+                mesh.call("svc", None, &clock, &mut |_| {}, |_| Ok(()), |_| false);
+        }
+        let status = mesh.status();
+        assert_eq!(status.buffered_spans, 2);
+        assert_eq!(status.span_capacity, 2);
+        assert_eq!(status.dropped_spans, 3);
+        assert_eq!(status.services, 1);
+        assert_eq!(mesh.take_spans().len(), 2);
+    }
+
+    #[test]
+    fn draining_clears_buffer_but_keeps_dropped_count() {
+        let mut mesh = ServiceMesh::with_span_capacity(1);
+        mesh.register("svc", config(), 0).unwrap();
+        let clock = || 0;
+        for _ in 0..3 {
+            let _: Result<(), CallError<()>> =
+                mesh.call("svc", None, &clock, &mut |_| {}, |_| Ok(()), |_| false);
+            mesh.take_spans();
+        }
+        // Each call buffers one span, so the buffer is drained before every
+        // call and nothing is dropped.
+        assert_eq!(mesh.status().dropped_spans, 0);
+
+        let _: Result<(), CallError<()>> =
+            mesh.call("svc", None, &clock, &mut |_| {}, |_| Ok(()), |_| false);
+        let _: Result<(), CallError<()>> =
+            mesh.call("svc", None, &clock, &mut |_| {}, |_| Ok(()), |_| false);
+        assert_eq!(mesh.status().buffered_spans, 1);
+        assert_eq!(mesh.status().dropped_spans, 1);
+        mesh.take_spans();
+        assert_eq!(mesh.status().buffered_spans, 0);
+        assert_eq!(mesh.status().dropped_spans, 1);
+    }
+
+    #[test]
+    fn default_mesh_uses_default_span_capacity() {
+        let mesh = ServiceMesh::default();
+        assert_eq!(mesh.status().span_capacity, DEFAULT_SPAN_CAPACITY);
+        assert_eq!(mesh.status().dropped_spans, 0);
     }
 }
