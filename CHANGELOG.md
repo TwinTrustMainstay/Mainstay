@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Rust SDK resilience (#2164, #2165, #2166, #2167)
+- `ServiceMesh` buffers at most `DEFAULT_SPAN_CAPACITY` spans between `take_spans` calls. Spans beyond that are dropped and counted. `ServiceMesh::status()` reports the buffer fill, the capacity, and the cumulative dropped count. `ServiceMesh::with_span_capacity` sets the capacity (#2164).
+- `ServiceMesh::register` returns a typed `ResilienceError` (`DuplicateService`, `InvalidConfig { reason }`, `UnknownService`) instead of `&'static str`. `ServiceMesh::service_config` looks up a registered service's settings (#2165).
+- `ServiceConfig` has `attempt_timeout_ms` and `deadline_ms`. An attempt over its timeout is `CallError::TimedOut` and is not retried. A retry or backoff that would cross the deadline stops the call with `CallError::DeadlineExceeded`. This is a breaking change for code that builds `ServiceConfig` with a struct literal (#2166).
+- Optional `async` feature: `retry_async` and `ServiceMesh::call_async`. `call_async` cancels attempts that pass their timeout or the deadline, so a hung call cannot block its caller (#2167).
+
 ### Bridge and Marketplace contracts
 - Added the `bridge` contract (`contracts/bridge`): chain registration and per-chain transfer/address constraints, token allowlists, outbound token locking with destination nonces, M-of-N relayer-attested inbound releases with confirmation and replay checks, rolling outflow limits, and hash-time-locked atomic swaps (`create_swap`, `claim_swap`, and `refund_swap`).
 - The `marketplace` contract (`contracts/marketplace`) is also documented in this release's Added entries below: dynamic maintenance pricing, price history and elasticity, open and sealed-bid auctions, credential-gated bidding, winner selection, and dispute handling.

@@ -5,5 +5,15 @@ edition = "2021"
 description = "Typed Rust client helpers for Mainstay Soroban contracts"
 license = "MIT"
 
+[features]
+# Async variants of the resilience helpers: `resilience::retry_async` and
+# `ServiceMesh::call_async`. Off by default, so synchronous users do not pull
+# in an async runtime.
+async = ["dep:tokio"]
+
 [dependencies]
 soroban-sdk = { workspace = true }
+tokio = { version = "1", default-features = false, features = ["time"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "time", "test-util"] }

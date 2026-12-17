@@ -1,5 +1,7 @@
 //! Typed client helpers for Mainstay Soroban contracts.
 
+pub mod resilience;
+
 use asset_registry_bindings::AssetRegistryBindings;
 use engineer_registry_bindings::EngineerRegistryBindings;
 use lending_bindings::LendingBindings;
@@ -146,6 +148,7 @@ mod lifecycle_bindings {
     #[allow(dead_code)]
     #[contractclient(name = "LifecycleBindings")]
     pub trait Lifecycle {
+        #[allow(clippy::too_many_arguments)]
         fn submit_maintenance(
             env: Env,
             asset_id: u64,
