@@ -437,6 +437,31 @@ fn vote_cap_is_enforced() {
     );
 }
 
+/// Issue #2111: a vote refreshes the instance TTL, so governance state stays readable
+/// past the TTL that `initialize` originally granted.
+#[test]
+fn vote_keeps_instance_state_alive_past_the_original_ttl() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let a = holder(&ctx, 100);
+    let _b = holder(&ctx, 100);
+    let id = ctx
+        .client
+        .create_proposal(&a, &title(&env), &param_kind(1));
+
+    // Just inside the TTL granted at initialization, then vote to refresh it.
+    env.ledger()
+        .with_mut(|li| li.sequence_number += shared::TTL_TARGET - 20_000);
+    ctx.client.vote(&a, &id, &true);
+
+    // Past the original expiry. The vote's refresh keeps the instance live.
+    env.ledger()
+        .with_mut(|li| li.sequence_number += shared::TTL_TARGET - 20_000);
+    assert_eq!(ctx.client.get_config(), config());
+    assert_eq!(ctx.client.get_total_shares(), 200);
+    assert_eq!(ctx.client.get_treasury_balance(), 0);
+}
+
 #[test]
 fn funding_grant_debits_treasury_and_checks_budget_at_execution() {
     let env = Env::default();

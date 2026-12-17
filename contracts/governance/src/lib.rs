@@ -246,6 +246,14 @@ fn require_admin_auth(env: &Env, admin: &Address) {
     }
 }
 
+/// Extends instance storage (config, totals, treasury) on every state change, so an
+/// unrefreshed TTL cannot archive governance state (issue #2111).
+fn bump_instance(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(shared::TTL_THRESHOLD, shared::TTL_TARGET);
+}
+
 fn load_config(env: &Env) -> GovernanceConfig {
     env.storage()
         .instance()
@@ -424,6 +432,7 @@ impl Governance {
     /// - [`ContractError::InvalidAmount`] if `amount` is zero
     pub fn mint_shares(env: Env, admin: Address, holder: Address, amount: u64) {
         require_admin_auth(&env, &admin);
+        bump_instance(&env);
         if amount == 0 {
             panic_with_error!(&env, ContractError::InvalidAmount);
         }
@@ -442,6 +451,7 @@ impl Governance {
     /// - [`ContractError::InsufficientShares`] if the sender holds fewer than `amount`
     pub fn transfer_shares(env: Env, from: Address, to: Address, amount: u64) {
         from.require_auth();
+        bump_instance(&env);
         if amount == 0 {
             panic_with_error!(&env, ContractError::InvalidAmount);
         }
@@ -479,6 +489,7 @@ impl Governance {
     ///   [`MAX_ACTIVE_PROPOSALS_PER_ADDRESS`] unfinalized proposals
     pub fn create_proposal(env: Env, proposer: Address, title: String, kind: ProposalKind) -> u64 {
         proposer.require_auth();
+        bump_instance(&env);
         let config = load_config(&env);
         let power = balance_of(&env, &proposer);
         if power == 0 || power < config.min_proposal_shares {
@@ -558,6 +569,7 @@ impl Governance {
     /// - [`ContractError::TooManyVotes`] if the proposal has reached its vote cap
     pub fn vote(env: Env, voter: Address, proposal_id: u64, support: bool) {
         voter.require_auth();
+        bump_instance(&env);
         let mut proposal = load_proposal(&env, proposal_id);
         let now = env.ledger().timestamp();
         if proposal.status != ProposalStatus::Active || now >= proposal.voting_ends_at {
@@ -627,6 +639,7 @@ impl Governance {
     /// - [`ContractError::AlreadyFinalized`] if the outcome is already recorded
     /// - [`ContractError::VotingStillOpen`] if the voting period has not ended
     pub fn finalize_proposal(env: Env, proposal_id: u64) -> ProposalStatus {
+        bump_instance(&env);
         let mut proposal = load_proposal(&env, proposal_id);
         if proposal.status != ProposalStatus::Active {
             panic_with_error!(&env, ContractError::AlreadyFinalized);
@@ -668,6 +681,7 @@ impl Governance {
     /// For a funding grant this debits the treasury ledger and emits a `GOV_FUND`
     /// event with `(recipient, amount)`. It does not transfer tokens.
     pub fn execute_proposal(env: Env, proposal_id: u64) {
+        bump_instance(&env);
         let mut proposal = load_proposal(&env, proposal_id);
         if proposal.status == ProposalStatus::Executed {
             panic_with_error!(&env, ContractError::AlreadyExecuted);
@@ -723,6 +737,7 @@ impl Governance {
     /// - [`ContractError::InvalidAmount`] if `amount` is zero
     pub fn fund_treasury(env: Env, admin: Address, amount: u64) {
         require_admin_auth(&env, &admin);
+        bump_instance(&env);
         if amount == 0 {
             panic_with_error!(&env, ContractError::InvalidAmount);
         }
