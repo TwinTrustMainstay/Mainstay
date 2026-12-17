@@ -12,8 +12,22 @@
 //! [`ServiceMesh`] combines them. Time and sleeping are injected by the caller,
 //! so behaviour is deterministic in tests and the real clock is supplied only
 //! at the edge.
+//!
+//! # Sync or async
+//!
+//! [`retry`] and [`ServiceMesh::call`] are blocking. They suit code without an
+//! async runtime, and they cannot interrupt an operation that never returns.
+//! With the `async` feature, [`retry_async`] and [`ServiceMesh::call_async`]
+//! await the operation and the backoff, so a runtime thread is not blocked.
+//! `call_async` also cancels an attempt that outlives its timeout or the
+//! call's deadline. Async callers should use the `_async` functions. Use the
+//! blocking ones only outside an async runtime.
 
 use std::collections::HashMap;
+#[cfg(feature = "async")]
+use std::future::Future;
+#[cfg(feature = "async")]
+use std::time::Duration;
 
 /// Exponential backoff policy.
 ///
@@ -83,6 +97,36 @@ pub fn retry<T, E>(
                     return Err(err);
                 }
                 sleep(policy.backoff_ms(attempt - 1));
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// Async form of [`retry`]. `op` returns a future for each attempt, and `sleep`
+/// returns a future for each backoff delay, so the runtime is not blocked
+/// while waiting.
+#[cfg(feature = "async")]
+pub async fn retry_async<T, E, Fut, S, SFut>(
+    policy: RetryPolicy,
+    mut op: impl FnMut(u32) -> Fut,
+    is_retryable: impl Fn(&E) -> bool,
+    mut sleep: S,
+) -> Result<T, E>
+where
+    Fut: Future<Output = Result<T, E>>,
+    S: FnMut(u64) -> SFut,
+    SFut: Future<Output = ()>,
+{
+    let mut attempt = 1;
+    loop {
+        match op(attempt).await {
+            Ok(value) => return Ok(value),
+            Err(err) => {
+                if attempt >= policy.max_attempts() || !is_retryable(&err) {
+                    return Err(err);
+                }
+                sleep(policy.backoff_ms(attempt - 1)).await;
                 attempt += 1;
             }
         }
@@ -347,6 +391,56 @@ fn exhausts_deadline(deadline_ms: Option<u64>, spent_ms: u64, delay_ms: u64) -> 
     deadline_ms.is_some_and(|limit| spent_ms.saturating_add(delay_ms) >= limit)
 }
 
+/// Checks a call before its first attempt: the service must be registered, the
+/// rate limit must allow it, and the circuit must be closed. A rejected call is
+/// recorded as a span, and the error is returned.
+fn admit<'a, E>(
+    configs: &HashMap<String, ServiceConfig>,
+    states: &'a mut HashMap<String, ServiceState>,
+    spans: &mut SpanBuffer,
+    ids: &mut IdGen,
+    service: &str,
+    parent: Option<TraceContext>,
+    clock: &dyn Fn() -> u64,
+) -> Result<(ServiceConfig, &'a mut ServiceState, Trace), CallError<E>> {
+    let config = *configs
+        .get(service)
+        .ok_or_else(|| CallError::UnknownService {
+            service: service.to_string(),
+        })?;
+    let state = states
+        .get_mut(service)
+        .ok_or_else(|| CallError::UnknownService {
+            service: service.to_string(),
+        })?;
+
+    let trace = match parent {
+        Some(ctx) => Trace {
+            trace_id: ctx.trace_id,
+            parent_span_id: Some(ctx.span_id),
+        },
+        None => Trace {
+            trace_id: ids.next_id(),
+            parent_span_id: None,
+        },
+    };
+
+    let now = clock();
+    if !state.bucket.try_acquire(now) {
+        spans.push(trace.span(ids, service, 0, SpanOutcome::RateLimited, now, now));
+        return Err(CallError::RateLimited {
+            service: service.to_string(),
+        });
+    }
+    if !state.breaker.allow(now) {
+        spans.push(trace.span(ids, service, 0, SpanOutcome::CircuitOpen, now, now));
+        return Err(CallError::CircuitOpen {
+            service: service.to_string(),
+        });
+    }
+    Ok((config, state, trace))
+}
+
 #[derive(Debug, Default)]
 struct IdGen(u64);
 
@@ -539,42 +633,8 @@ impl ServiceMesh {
             spans,
             ids,
         } = self;
-
-        let config = *configs
-            .get(service)
-            .ok_or_else(|| CallError::UnknownService {
-                service: service.to_string(),
-            })?;
-        let state = states
-            .get_mut(service)
-            .ok_or_else(|| CallError::UnknownService {
-                service: service.to_string(),
-            })?;
-
-        let trace = match parent {
-            Some(ctx) => Trace {
-                trace_id: ctx.trace_id,
-                parent_span_id: Some(ctx.span_id),
-            },
-            None => Trace {
-                trace_id: ids.next_id(),
-                parent_span_id: None,
-            },
-        };
-
+        let (config, state, trace) = admit(configs, states, spans, ids, service, parent, clock)?;
         let started = clock();
-        if !state.bucket.try_acquire(started) {
-            spans.push(trace.span(ids, service, 0, SpanOutcome::RateLimited, started, started));
-            return Err(CallError::RateLimited {
-                service: service.to_string(),
-            });
-        }
-        if !state.breaker.allow(started) {
-            spans.push(trace.span(ids, service, 0, SpanOutcome::CircuitOpen, started, started));
-            return Err(CallError::CircuitOpen {
-                service: service.to_string(),
-            });
-        }
 
         let mut attempt: u32 = 1;
         loop {
@@ -625,6 +685,145 @@ impl ServiceMesh {
                     sleep(delay);
                     let resume = clock();
                     if exhausts_deadline(config.deadline_ms, resume.saturating_sub(started), 0) {
+                        return Err(CallError::DeadlineExceeded {
+                            service: service.to_string(),
+                        });
+                    }
+                    if !state.breaker.allow(resume) {
+                        spans.push(trace.span(
+                            ids,
+                            service,
+                            0,
+                            SpanOutcome::CircuitOpen,
+                            resume,
+                            resume,
+                        ));
+                        return Err(CallError::CircuitOpen {
+                            service: service.to_string(),
+                        });
+                    }
+                    attempt += 1;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "async")]
+impl ServiceMesh {
+    /// Async form of [`ServiceMesh::call`]. `op` returns a future for each
+    /// attempt, and `sleep` returns a future for each backoff delay.
+    ///
+    /// Unlike `call`, a pending attempt is cancelled when it passes
+    /// `attempt_timeout_ms` or the call's `deadline_ms`. A closure that never
+    /// returns is therefore reported as [`CallError::TimedOut`] or
+    /// [`CallError::DeadlineExceeded`], and the call does not hang.
+    ///
+    /// Timeouts and the deadline use tokio timers. The `clock` still supplies
+    /// span timestamps and the circuit breaker's and rate limiter's times.
+    /// Other rules match `call`. A timed-out attempt is not retried, and an
+    /// attempt that finishes after its timeout is not counted as a success.
+    pub async fn call_async<T, E, Fut, S, SFut>(
+        &mut self,
+        service: &str,
+        parent: Option<TraceContext>,
+        clock: &dyn Fn() -> u64,
+        mut sleep: S,
+        mut op: impl FnMut(u32) -> Fut,
+        is_retryable: impl Fn(&E) -> bool,
+    ) -> Result<T, CallError<E>>
+    where
+        Fut: Future<Output = Result<T, E>>,
+        S: FnMut(u64) -> SFut,
+        SFut: Future<Output = ()>,
+    {
+        let Self {
+            configs,
+            states,
+            spans,
+            ids,
+        } = self;
+        let (config, state, trace) = admit(configs, states, spans, ids, service, parent, clock)?;
+
+        let deadline = config
+            .deadline_ms
+            .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
+        let mut attempt: u32 = 1;
+        loop {
+            // Time left in the whole call, if it has a deadline.
+            let remaining =
+                deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
+            if remaining == Some(Duration::ZERO) {
+                return Err(CallError::DeadlineExceeded {
+                    service: service.to_string(),
+                });
+            }
+            // The attempt's limit is the tighter of its own timeout and the
+            // time left. `deadline_bound` records which one applies.
+            let attempt_limit = config.attempt_timeout_ms.map(Duration::from_millis);
+            let (limit, deadline_bound) = match (attempt_limit, remaining) {
+                (Some(a), Some(r)) if r < a => (Some(r), true),
+                (Some(a), _) => (Some(a), false),
+                (None, Some(r)) => (Some(r), true),
+                (None, None) => (None, false),
+            };
+
+            let start = clock();
+            let fut = op(attempt);
+            let outcome = match limit {
+                Some(limit) => tokio::time::timeout(limit, fut).await.ok(),
+                None => Some(fut.await),
+            };
+            let end = clock();
+
+            match outcome {
+                None => {
+                    state.breaker.record_failure(end);
+                    spans.push(trace.span(
+                        ids,
+                        service,
+                        attempt,
+                        SpanOutcome::TimedOut,
+                        start,
+                        end,
+                    ));
+                    return Err(if deadline_bound {
+                        CallError::DeadlineExceeded {
+                            service: service.to_string(),
+                        }
+                    } else {
+                        CallError::TimedOut {
+                            service: service.to_string(),
+                            attempt,
+                        }
+                    });
+                }
+                Some(Ok(value)) => {
+                    state.breaker.record_success();
+                    spans.push(trace.span(ids, service, attempt, SpanOutcome::Success, start, end));
+                    return Ok(value);
+                }
+                Some(Err(err)) => {
+                    state.breaker.record_failure(end);
+                    spans.push(trace.span(ids, service, attempt, SpanOutcome::Failure, start, end));
+
+                    if attempt >= config.retry.max_attempts() || !is_retryable(&err) {
+                        return Err(CallError::Failed(err));
+                    }
+
+                    let delay = config.retry.backoff_ms(attempt - 1);
+                    if let Some(d) = deadline {
+                        let left = d.saturating_duration_since(tokio::time::Instant::now());
+                        if Duration::from_millis(delay) >= left {
+                            return Err(CallError::DeadlineExceeded {
+                                service: service.to_string(),
+                            });
+                        }
+                    }
+
+                    sleep(delay).await;
+                    let resume = clock();
+                    if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
                         return Err(CallError::DeadlineExceeded {
                             service: service.to_string(),
                         });
@@ -1320,5 +1519,235 @@ mod tests {
                 reason: "deadline_ms must be greater than 0"
             })
         );
+    }
+}
+
+#[cfg(all(test, feature = "async"))]
+mod async_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::time::Duration;
+
+    fn config() -> ServiceConfig {
+        ServiceConfig {
+            retry: RetryPolicy::new(4, 100, 1_000).unwrap(),
+            failure_threshold: 5,
+            cooldown_ms: 500,
+            rate_capacity: 10,
+            rate_per_second: 10,
+            attempt_timeout_ms: None,
+            deadline_ms: None,
+        }
+    }
+
+    fn sleep_real(ms: u64) -> impl Future<Output = ()> {
+        tokio::time::sleep(Duration::from_millis(ms))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_async_retries_with_backoff_then_succeeds() {
+        let sleeps = RefCell::new(Vec::new());
+        let result: Result<u32, &str> = retry_async(
+            RetryPolicy::new(4, 100, 1_000).unwrap(),
+            |attempt| async move {
+                if attempt < 3 {
+                    Err("busy")
+                } else {
+                    Ok(attempt)
+                }
+            },
+            |_| true,
+            |ms| {
+                sleeps.borrow_mut().push(ms);
+                std::future::ready(())
+            },
+        )
+        .await;
+        assert_eq!(result, Ok(3));
+        assert_eq!(*sleeps.borrow(), vec![100, 200]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_async_returns_last_error_when_attempts_run_out() {
+        let result: Result<(), u32> = retry_async(
+            RetryPolicy::new(3, 10, 10).unwrap(),
+            |attempt| async move { Err(attempt) },
+            |_| true,
+            |_| std::future::ready(()),
+        )
+        .await;
+        assert_eq!(result, Err(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_async_succeeds_and_records_span() {
+        let mut mesh = ServiceMesh::new();
+        mesh.register("svc", config(), 0).unwrap();
+        let clock = || 0;
+        let result: Result<u32, CallError<&str>> = mesh
+            .call_async(
+                "svc",
+                None,
+                &clock,
+                sleep_real,
+                |attempt| async move {
+                    if attempt < 2 {
+                        Err("busy")
+                    } else {
+                        Ok(attempt)
+                    }
+                },
+                |_| true,
+            )
+            .await;
+        assert_eq!(result, Ok(2));
+        let spans = mesh.take_spans();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[1].outcome, SpanOutcome::Success);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_async_times_out_a_closure_that_never_returns() {
+        let mut mesh = ServiceMesh::new();
+        let limited = ServiceConfig {
+            attempt_timeout_ms: Some(50),
+            ..config()
+        };
+        mesh.register("rpc", limited, 0).unwrap();
+        let clock = || 0;
+        let result: Result<(), CallError<&str>> = mesh
+            .call_async(
+                "rpc",
+                None,
+                &clock,
+                sleep_real,
+                // Never resolves, like a hung RPC call.
+                |_| std::future::pending::<Result<(), &str>>(),
+                |_| true,
+            )
+            .await;
+        assert_eq!(
+            result,
+            Err(CallError::TimedOut {
+                service: "rpc".into(),
+                attempt: 1,
+            })
+        );
+        let spans = mesh.take_spans();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].outcome, SpanOutcome::TimedOut);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_async_deadline_cancels_a_closure_that_never_returns() {
+        let mut mesh = ServiceMesh::new();
+        let budgeted = ServiceConfig {
+            deadline_ms: Some(100),
+            ..config()
+        };
+        mesh.register("rpc", budgeted, 0).unwrap();
+        let clock = || 0;
+        let started = tokio::time::Instant::now();
+        let result: Result<(), CallError<&str>> = mesh
+            .call_async(
+                "rpc",
+                None,
+                &clock,
+                sleep_real,
+                |_| std::future::pending::<Result<(), &str>>(),
+                |_| true,
+            )
+            .await;
+        assert_eq!(
+            result,
+            Err(CallError::DeadlineExceeded {
+                service: "rpc".into()
+            })
+        );
+        assert_eq!(started.elapsed(), Duration::from_millis(100));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_async_deadline_stops_before_a_backoff_that_crosses_it() {
+        let mut mesh = ServiceMesh::new();
+        // Backoff is 100 ms, then 200 ms. With a 250 ms budget, the second
+        // retry would wait until 300 ms, so it must not start.
+        let budgeted = ServiceConfig {
+            retry: RetryPolicy::new(5, 100, 1_000).unwrap(),
+            deadline_ms: Some(250),
+            ..config()
+        };
+        mesh.register("svc", budgeted, 0).unwrap();
+        let clock = || 0;
+        let calls = Cell::new(0);
+        let sleeps = RefCell::new(Vec::new());
+        let result: Result<(), CallError<&str>> = mesh
+            .call_async(
+                "svc",
+                None,
+                &clock,
+                |ms| {
+                    sleeps.borrow_mut().push(ms);
+                    sleep_real(ms)
+                },
+                |_| {
+                    calls.set(calls.get() + 1);
+                    std::future::ready(Err("busy"))
+                },
+                |_| true,
+            )
+            .await;
+        assert_eq!(
+            result,
+            Err(CallError::DeadlineExceeded {
+                service: "svc".into()
+            })
+        );
+        assert_eq!(calls.get(), 2);
+        assert_eq!(*sleeps.borrow(), vec![100]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_attempt_opens_circuit_for_later_calls() {
+        // A timed-out attempt counts as a failure and opens the circuit,
+        // so the next call is rejected without reaching the service.
+        let mut mesh = ServiceMesh::new();
+        let single = ServiceConfig {
+            retry: RetryPolicy::new(1, 10, 10).unwrap(),
+            failure_threshold: 1,
+            attempt_timeout_ms: Some(10),
+            ..config()
+        };
+        mesh.register("rpc", single, 0).unwrap();
+        let clock = || 0;
+        let first: Result<(), CallError<&str>> = mesh
+            .call_async(
+                "rpc",
+                None,
+                &clock,
+                sleep_real,
+                |_| std::future::pending::<Result<(), &str>>(),
+                |_| true,
+            )
+            .await;
+        assert!(matches!(first, Err(CallError::TimedOut { .. })));
+        assert_eq!(mesh.circuit_state("rpc"), Some(CircuitState::Open));
+
+        let mut reached = false;
+        let second: Result<(), CallError<&str>> = mesh
+            .call_async(
+                "rpc",
+                None,
+                &clock,
+                sleep_real,
+                |_| {
+                    reached = true;
+                    std::future::ready(Ok(()))
+                },
+                |_| true,
+            )
+            .await;
+        assert!(matches!(second, Err(CallError::CircuitOpen { .. })));
+        assert!(!reached);
     }
 }

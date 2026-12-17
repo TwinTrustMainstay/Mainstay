@@ -59,6 +59,14 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
+      # The SDK's async resilience helpers (#2167) sit behind a feature flag,
+      # so the default run above does not compile or test them.
+      - name: Run SDK tests with the async feature
+        run: cargo test -p mainstay-sdk --features async --locked
+
+      - name: Clippy SDK with the async feature
+        run: cargo clippy -p mainstay-sdk --all-targets --features async --locked -- -D warnings
+
       - name: Verify Cargo.lock unchanged
         run: git diff --exit-code Cargo.lock
 

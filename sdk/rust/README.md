@@ -91,10 +91,35 @@ Do not retry non-idempotent calls on ambiguous failures (for example, a
 timeout after a transaction was submitted). Mark only errors you know did not
 change state as retryable.
 
+### Async callers
+
+Enable the `async` feature to get `retry_async` and `ServiceMesh::call_async`.
+They await each attempt and each backoff, so a runtime thread is not blocked:
+
+```toml
+mainstay-sdk = { version = "0.1", features = ["async"] }
+```
+
+```rust
+let result = mesh.call_async(
+    "lifecycle",
+    None,
+    &|| now_ms(),
+    |ms| tokio::time::sleep(std::time::Duration::from_millis(ms)),
+    |_attempt| async { submit_transaction().await },   // returns a Future<Output = Result<T, E>>
+    |err| err.is_transient(),
+).await;
+```
+
+`call_async` also cancels an attempt that passes `attempt_timeout_ms` or the
+call's `deadline_ms`, so a hung RPC call ends in `TimedOut` or
+`DeadlineExceeded`. The blocking `call` cannot interrupt a closure that never
+returns. Async code should use the `_async` functions. Timeouts and the
+deadline use tokio timers, while spans, the circuit breaker, and the rate
+limiter still use the injected clock.
+
 Timeouts bound latency without changing retry rules. `attempt_timeout_ms`
 caps a single attempt, and a timed-out attempt is never retried because it may
 still have taken effect. `deadline_ms` caps the whole call, including backoff:
 the mesh stops with `DeadlineExceeded` rather than start a retry that would
-cross the budget. `ServiceMesh::call` checks an attempt's duration only after
-the closure returns, so it cannot interrupt a closure that never returns. Use
-the async variant for calls that may hang.
+cross the budget.
