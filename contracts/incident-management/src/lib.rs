@@ -324,6 +324,11 @@ impl IncidentManagement {
     /// Marks an action item complete. Only the item's owner may do this.
     pub fn complete_action_item(env: Env, owner: Address, id: u64, item_id: u32) {
         owner.require_auth();
+        // Items are part of the record. Once the incident is closed, the sign-off point has
+        // passed and nothing on it may change.
+        if load_incident(&env, id).status == Status::Closed {
+            panic_with_error!(&env, ContractError::IncidentClosed);
+        }
         let mut items = load_action_items(&env, id);
 
         let mut found = false;

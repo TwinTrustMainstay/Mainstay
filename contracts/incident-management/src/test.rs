@@ -4,8 +4,9 @@ use crate::{DataKey, IncidentManagement, IncidentManagementClient, Severity, Sta
 use soroban_sdk::testutils::storage::{Instance as _, Persistent as _};
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{
-    symbol_short, testutils::Address as _, testutils::Events, testutils::Ledger, vec, Address, Env,
-    IntoVal, String, TryFromVal,
+    symbol_short,
+    testutils::{Address as _, Events, Ledger},
+    vec, Address, Env, IntoVal, String, TryFromVal,
 };
 
 fn setup(env: &Env) -> (IncidentManagementClient<'_>, Address) {
@@ -284,6 +285,7 @@ fn ids_are_never_reused_when_the_counter_is_lost() {
     // Opening again would reuse id 1 and overwrite the existing incident. It must be refused.
     open(&env, &client, Severity::Sev1);
 }
+
 #[test]
 fn incident_and_action_item_entries_have_extended_ttl() {
     let env = Env::default();
@@ -318,6 +320,7 @@ fn incident_records_survive_ledger_advance_past_default_ttl() {
     assert_eq!(client.get_incident(&id).severity, Severity::Sev2);
     assert_eq!(client.get_action_items(&id).len(), 1);
 }
+
 #[test]
 #[should_panic(expected = "Error(Contract, #11)")]
 fn root_cause_cannot_be_rewritten_once_closed() {
@@ -354,4 +357,32 @@ fn postmortem_event_carries_hashes_of_previous_and_new_text() {
     let hash = |s: &String| env.crypto().sha256(&s.clone().to_xdr(&env)).to_bytes();
     assert_eq!(data, (id, hash(&first), hash(&second)));
     assert_ne!(data.1, data.2);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #11)")]
+fn action_item_cannot_be_completed_once_incident_closed() {
+    let env = Env::default();
+    let (client, admin) = setup(&env);
+    let id = open(&env, &client, Severity::Sev3);
+    let owner = Address::generate(&env);
+    let item = client.add_action_item(&admin, &id, &String::from_str(&env, "Review"), &owner);
+    client.update_status(&admin, &id, &Status::Resolved);
+    client.update_status(&admin, &id, &Status::Closed);
+    client.complete_action_item(&owner, &id, &item);
+}
+
+#[test]
+fn action_item_state_is_unchanged_when_completion_is_refused() {
+    let env = Env::default();
+    let (client, admin) = setup(&env);
+    let id = open(&env, &client, Severity::Sev3);
+    let owner = Address::generate(&env);
+    let item = client.add_action_item(&admin, &id, &String::from_str(&env, "Review"), &owner);
+    client.update_status(&admin, &id, &Status::Resolved);
+    client.update_status(&admin, &id, &Status::Closed);
+
+    let result = client.try_complete_action_item(&owner, &id, &item);
+    assert!(result.is_err());
+    assert!(!client.get_action_items(&id).get(0).unwrap().completed);
 }
