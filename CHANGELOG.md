@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and hash-based maintenance evidence attachments to the lifecycle contract.
 
 ### Added
+- `sdk/rust`: a half-open `CircuitBreaker` whose probe never reports now admits a new probe after `cooldown_ms`, rather than refusing calls indefinitely (closes #2163)
+- `sdk/rust`: `RetryPolicy::backoff_ms` applies equal jitter and returns a delay in `ceiling/2..=ceiling` from an injected `Jitter` source. `retry` takes that source, and `RetryPolicy::ceiling_ms` keeps the deterministic ceiling. The `resilience` module is now exported from `mainstay_sdk`, where it was previously not compiled (closes #2162)
+- `mobile-api`: `parse_fields` now supports escaping. `\` escapes the next character, so a field name can contain a comma. A trailing backslash returns the new `MalformedFields` error, and `parse_fields` returns `Result<Vec<String>, MobileApiError>` (closes #2161)
+- `mobile-api`: fuzz target `mobile_api_version_fuzz` covers `parse_version` and `negotiate_version` and asserts that every negotiated version is in the supported list (closes #2160)
 - `lending`: `set_asset_registry_contract` and `set_lifecycle_contract` now emit events with the old and new contract addresses (closes [#2010](https://github.com/TwinTrustMainstay/Mainstay/issues/2010))
 - `lending`: `record_lien` now emits a `lien_cr` event with `asset_id` and `loan_id` (closes [#2007](https://github.com/TwinTrustMainstay/Mainstay/issues/2007))
 - `lending`: `release_lien` now emits a `lien_rl` event with `asset_id` and `loan_id` (closes [#2007](https://github.com/TwinTrustMainstay/Mainstay/issues/2007))

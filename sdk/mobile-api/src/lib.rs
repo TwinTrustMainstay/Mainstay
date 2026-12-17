@@ -24,6 +24,8 @@ pub enum MobileApiError {
     UnsupportedVersion { requested: u32, supported: Vec<u32> },
     /// The client has exhausted its request budget. Retry after the given seconds.
     RateLimited { retry_after_secs: u64 },
+    /// The field list ends in an escape character with nothing to escape.
+    MalformedFields(String),
 }
 
 /// Parse `v2` or `2` into a major version number.
@@ -240,12 +242,43 @@ impl PushQueue {
 }
 
 /// Split a comma-separated field list such as `"id,status"` into field names.
-/// Blank entries are dropped.
-pub fn parse_fields(raw: &str) -> Vec<&str> {
-    raw.split(',')
-        .map(str::trim)
-        .filter(|f| !f.is_empty())
-        .collect()
+///
+/// Escaping rules:
+///
+/// - `,` separates fields.
+/// - `\` escapes the next character, so `\,` puts a literal comma inside a name
+///   and `\\` puts a literal backslash in one.
+/// - Whitespace around each name is trimmed, and blank names are dropped.
+/// - A backslash at the very end of the input has nothing to escape and is
+///   rejected with [`MobileApiError::MalformedFields`].
+///
+/// Without escaping, a name that contained a comma would split silently and shift
+/// every later field.
+pub fn parse_fields(raw: &str) -> Result<Vec<String>, MobileApiError> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut chars = raw.chars();
+
+    while let Some(c) = chars.next() {
+        match c {
+            ',' => push_field(&mut fields, &mut current),
+            '\\' => match chars.next() {
+                Some(escaped) => current.push(escaped),
+                None => return Err(MobileApiError::MalformedFields(raw.to_string())),
+            },
+            other => current.push(other),
+        }
+    }
+    push_field(&mut fields, &mut current);
+    Ok(fields)
+}
+
+fn push_field(fields: &mut Vec<String>, current: &mut String) {
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        fields.push(trimmed.to_string());
+    }
+    current.clear();
 }
 
 /// Return only the requested fields of a record. An empty `fields` list returns the whole record.
@@ -388,11 +421,48 @@ mod tests {
     #[test]
     fn projection_returns_requested_fields_only() {
         let rec = record();
-        let fields = parse_fields("id, status ,,missing");
-        let selected = select_fields(&rec, &fields);
+        let fields = parse_fields("id, status ,,missing").unwrap();
+        let names: Vec<&str> = fields.iter().map(String::as_str).collect();
+        let selected = select_fields(&rec, &names);
         assert_eq!(selected.len(), 2);
         assert_eq!(selected.get("status").map(String::as_str), Some("Active"));
         assert!(!selected.contains_key("notes"));
         assert_eq!(select_fields(&rec, &[]), rec);
+    }
+
+    #[test]
+    fn escaped_delimiter_stays_inside_its_field() {
+        assert_eq!(
+            parse_fields(r"a\,b,c").unwrap(),
+            vec!["a,b".to_string(), "c".to_string()]
+        );
+    }
+
+    #[test]
+    fn delimiter_inside_value_does_not_shift_later_fields() {
+        let fields = parse_fields(r"x\,y,status,id").unwrap();
+        assert_eq!(fields, vec!["x,y", "status", "id"]);
+    }
+
+    #[test]
+    fn escaped_backslash_is_literal_and_does_not_escape_the_next_comma() {
+        assert_eq!(
+            parse_fields(r"a\\,b").unwrap(),
+            vec!["a\\".to_string(), "b".to_string()]
+        );
+    }
+
+    #[test]
+    fn trailing_backslash_is_rejected() {
+        assert!(matches!(
+            parse_fields(r"id,status\"),
+            Err(MobileApiError::MalformedFields(_))
+        ));
+    }
+
+    #[test]
+    fn empty_and_blank_input_yields_no_fields() {
+        assert!(parse_fields("").unwrap().is_empty());
+        assert!(parse_fields(" , ,").unwrap().is_empty());
     }
 }
