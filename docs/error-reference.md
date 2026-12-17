@@ -413,14 +413,20 @@ The `governance` contract implements voting shares, proposals, quorum-based voti
 | 12 | `RecordExpired` | The record's validity has ended, so it can no longer be renewed. |
 | 13 | `InvalidValidity` | The record validity period is outside the allowed range (1 to 20 years). |
 | 14 | `InvalidAuthorityValidity` | The authority's validity end is not in the future. |
-| 15 | `HistoryFull` | The authority history has reached `MAX_HISTORY_ENTRIES` (200). |
+| 15 | `HistoryFull` | Retired and no longer returned. Authority changes succeed when the history is full; the oldest entry is dropped and every change is still emitted as an event. |
 | 16 | `InvalidRevocationTime` | A revocation was set to take effect in the future. |
+| 17 | `InvalidRecordHash` | The record hash is all zeros. A placeholder is not a valid anchor for content. |
+| 18 | `RenewalLimitReached` | The record already has `MAX_RENEWALS_PER_RECORD` (100) renewals. |
+| 19 | `AuthorityTermTooLong` | `renew_authority` asked for a `valid_until` further from now than the maximum authority term (default 10 years). |
+| 20 | `InvalidAuthorityTerm` | The maximum authority term is outside the allowed range (1 to 20 years). |
 
 
 - **`AuthorityExpired`** – the TSA key's window has ended. Renew the authority (`renew_authority`) or use a current key.
 - **`AuthorityRevoked`** – the key is revoked. Obtain attestations from the replacement authority. Revoked keys cannot be re-registered.
 - **`FutureTimestamp`** – the TSA's clock is ahead of the ledger. Check the relayer's clock sync.
-- **`HistoryFull`** – archive `get_authority_history` off-chain, then start a new deployment if the log has to be reset.
+- **`InvalidRecordHash`** – hash the record content (for example, SHA-256) and submit that digest. Do not submit a zero placeholder.
+- **`RenewalLimitReached`** – the record has used all its renewals. Create a new record for the content, and keep the old one as evidence.
+- **`AuthorityTermTooLong`** – set `valid_until` no further than the maximum term from the current ledger time, or ask the admin to raise the cap with `set_max_authority_term`.
 
 ## Common patterns across all contracts
 

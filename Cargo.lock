@@ -1179,9 +1179,12 @@ name = "mainstay-benchmarks"
 version = "0.1.0"
 dependencies = [
  "asset-registry",
+ "bridge",
  "criterion",
  "engineer-registry",
+ "insurance-pool",
  "lifecycle",
+ "marketplace",
  "soroban-sdk",
 ]
 
