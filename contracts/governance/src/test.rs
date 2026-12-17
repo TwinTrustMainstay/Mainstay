@@ -594,6 +594,83 @@ fn config_proposal_updates_governance_settings() {
     assert_eq!(ctx.client.get_config(), next);
 }
 
+/// Latest event whose topics equal `topics`, as `(proposal_id, before, after)`-style data.
+fn last_event_data(env: &Env, topics: soroban_sdk::Vec<soroban_sdk::Val>) -> soroban_sdk::Val {
+    let events = env.events().all();
+    events
+        .iter()
+        .rfind(|(_, t, _)| *t == topics)
+        .expect("expected event with matching topics")
+        .2
+}
+
+#[test]
+fn initialize_emits_config_with_no_previous_value() {
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    let topics = soroban_sdk::Vec::from_array(&env, [CONFIG_TOPIC.into_val(&env)]);
+    let data = last_event_data(&env, topics);
+    let payload: (Option<u64>, Option<GovernanceConfig>, GovernanceConfig) = data.into_val(&env);
+    assert_eq!(payload, (None, None, config()));
+    assert_eq!(ctx.client.get_config(), config());
+}
+
+#[test]
+fn config_proposal_emits_previous_and_new_config() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let a = holder(&ctx, 100);
+    let mut next = config();
+    next.quorum_bps = 3_000;
+    next.execution_delay_secs = 5;
+
+    let id = ctx
+        .client
+        .create_proposal(&a, &title(&env), &ProposalKind::Config(next.clone()));
+    ctx.client.vote(&a, &id, &true);
+    at(&env, T0 + PERIOD);
+    ctx.client.finalize_proposal(&id);
+    ctx.client.execute_proposal(&id);
+
+    let topics = soroban_sdk::Vec::from_array(&env, [CONFIG_TOPIC.into_val(&env)]);
+    let data = last_event_data(&env, topics);
+    let payload: (Option<u64>, Option<GovernanceConfig>, GovernanceConfig) = data.into_val(&env);
+    assert_eq!(payload, (Some(id), Some(config()), next));
+}
+
+#[test]
+fn parameter_writes_emit_previous_and_new_values() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let a = holder(&ctx, 100);
+    let name = symbol_short!("FEE_BPS");
+    let topics =
+        soroban_sdk::Vec::from_array(&env, [PARAM_TOPIC.into_val(&env), name.into_val(&env)]);
+
+    // First write: the parameter had no previous value.
+    let first = ctx
+        .client
+        .create_proposal(&a, &title(&env), &param_kind(25));
+    ctx.client.vote(&a, &first, &true);
+    at(&env, T0 + PERIOD);
+    ctx.client.finalize_proposal(&first);
+    ctx.client.execute_proposal(&first);
+    let payload: (u64, Option<u64>, u64) = last_event_data(&env, topics.clone()).into_val(&env);
+    assert_eq!(payload, (first, None, 25));
+
+    // Second write: the previous value is the one set by the first proposal.
+    let second = ctx
+        .client
+        .create_proposal(&a, &title(&env), &param_kind(40));
+    ctx.client.vote(&a, &second, &true);
+    at(&env, T0 + 2 * PERIOD);
+    ctx.client.finalize_proposal(&second);
+    ctx.client.execute_proposal(&second);
+    let payload: (u64, Option<u64>, u64) = last_event_data(&env, topics).into_val(&env);
+    assert_eq!(payload, (second, Some(25), 40));
+}
+
 #[test]
 fn config_proposal_rejects_invalid_settings() {
     let env = Env::default();

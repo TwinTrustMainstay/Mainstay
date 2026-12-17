@@ -234,6 +234,31 @@ const EXECUTE_TOPIC: Symbol = symbol_short!("GOV_EXEC");
 const MINT_TOPIC: Symbol = symbol_short!("GOV_MINT");
 const TRANSFER_TOPIC: Symbol = symbol_short!("GOV_XFER");
 const FUND_TOPIC: Symbol = symbol_short!("GOV_FUND");
+const CONFIG_TOPIC: Symbol = symbol_short!("GOV_CFG");
+const PARAM_TOPIC: Symbol = symbol_short!("GOV_PARM");
+
+/// Emits a `GOV_CFG` event for every write to the governance configuration.
+///
+/// Data is `(proposal_id, before, after)`. `proposal_id` is `None` and `before` is
+/// `None` for the write made by `initialize`.
+fn emit_config_change(
+    env: &Env,
+    proposal_id: Option<u64>,
+    before: Option<GovernanceConfig>,
+    after: &GovernanceConfig,
+) {
+    env.events()
+        .publish((CONFIG_TOPIC,), (proposal_id, before, after.clone()));
+}
+
+/// Emits a `GOV_PARM` event for every write to the parameter store.
+///
+/// Topics are `(GOV_PARM, name)`. Data is `(proposal_id, before, after)`, where
+/// `before` is `None` if the parameter had never been set.
+fn emit_param_change(env: &Env, proposal_id: u64, name: &Symbol, before: Option<u64>, after: u64) {
+    env.events()
+        .publish((PARAM_TOPIC, name.clone()), (proposal_id, before, after));
+}
 
 fn require_admin_auth(env: &Env, admin: &Address) {
     let stored: Address = env
@@ -407,6 +432,7 @@ impl Governance {
         validate_config(&env, &config);
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::Config, &config);
+        emit_config_change(&env, None, None, &config);
         env.storage().instance().set(&DataKey::TotalShares, &0u64);
         env.storage().instance().set(&DataKey::Treasury, &0u64);
         env.storage()
@@ -685,13 +711,20 @@ impl Governance {
         match proposal.kind.clone() {
             ProposalKind::Config(new_config) => {
                 validate_config(&env, &new_config);
+                let before = load_config(&env);
                 env.storage().instance().set(&DataKey::Config, &new_config);
+                emit_config_change(&env, Some(proposal_id), Some(before), &new_config);
             }
             ProposalKind::Parameter(name, value) => {
                 validate_parameter(&env, &name, value);
+                let before: Option<u64> = env
+                    .storage()
+                    .persistent()
+                    .get(&DataKey::Param(name.clone()));
                 env.storage()
                     .persistent()
-                    .set(&DataKey::Param(name), &value);
+                    .set(&DataKey::Param(name.clone()), &value);
+                emit_param_change(&env, proposal_id, &name, before, value);
             }
             ProposalKind::Funding(recipient, amount) => {
                 let treasury: u64 = env
