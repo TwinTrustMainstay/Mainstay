@@ -48,8 +48,9 @@ The separate domain tags stop a creation attestation from being replayed as a re
 - **Authority rotation.** An authority's validity window (`valid_until`) limits the
   times it may attest to. Renewals are rejected once the window ends.
 - **Revocation.** `revoke_authority` takes an `effective_from` time, which may be in the
-  past. Timestamps at or after it become invalid, and the authority can issue nothing
-  new. Use a backdated `effective_from` when a key is known to have been compromised
+  past. Timestamps at or after it become invalid, and the authority cannot attest to any
+  time at or after it. Attestations to earlier times, including back-dated ones submitted
+  after the revocation, are still accepted. Use a backdated `effective_from` when a key is known to have been compromised
   from some earlier point.
 
 ## Limits

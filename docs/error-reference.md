@@ -404,7 +404,7 @@ The `governance` contract implements voting shares, proposals, quorum-based voti
 
 | 4 | `AuthorityNotFound` | No timestamp authority is registered under this key. |
 | 5 | `AuthorityAlreadyExists` | An authority with this key is already registered, including a revoked one. |
-| 6 | `AuthorityRevoked` | The authority has been revoked and can no longer attest. |
+| 6 | `AuthorityRevoked` | The authority is revoked and the attested time is at or after its `revoked_at`. Times before `revoked_at` are still accepted. |
 | 7 | `AuthorityExpired` | The attested time is past the authority's validity window. |
 | 8 | `RecordExists` | A timestamp is already recorded for this record id. |
 | 9 | `RecordNotFound` | No timestamp record exists for this id. |

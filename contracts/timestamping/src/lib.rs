@@ -91,8 +91,8 @@ pub struct Authority {
     pub added_at: u64,
     /// Attestations with a time after this are rejected.
     pub valid_until: u64,
-    /// Set by revocation. Timestamps at or after this time are invalid, and no new
-    /// attestations are accepted. The admin may backdate this to when a key was compromised.
+    /// Set by revocation. Attestations to a time at or after this are refused, and
+    /// timestamps earlier than it stay acceptable. The admin may backdate this to when a key was compromised.
     pub revoked_at: Option<u64>,
 }
 
@@ -214,8 +214,12 @@ fn check_authority_window(
     timestamp: u64,
     now: u64,
 ) -> Result<(), ContractError> {
-    if authority.revoked_at.is_some() {
-        return Err(ContractError::AuthorityRevoked);
+    // A revocation takes effect at `revoked_at`. Attestations timestamped before
+    // that remain acceptable, so a time the contract accepted is not refused later.
+    if let Some(revoked_at) = authority.revoked_at {
+        if timestamp >= revoked_at {
+            return Err(ContractError::AuthorityRevoked);
+        }
     }
     if timestamp > authority.valid_until {
         return Err(ContractError::AuthorityExpired);
@@ -331,8 +335,9 @@ impl Timestamping {
     }
 
     /// Revokes an authority from `effective_from`. Timestamps it issued at or after
-    /// that time become invalid, and it can issue nothing new. `effective_from` may be
-    /// in the past (for a key compromised earlier), but not the future. Admin only.
+    /// that time become invalid, and it cannot attest to any time at or after it.
+    /// Earlier times remain acceptable. `effective_from` may be in the past (for a key
+    /// compromised earlier), but not the future. Admin only.
     pub fn revoke_authority(
         env: Env,
         admin: Address,

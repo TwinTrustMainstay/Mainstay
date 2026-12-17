@@ -242,6 +242,54 @@ fn revocation_invalidates_timestamps_from_its_effective_time() {
     );
 }
 
+/// Issue #2101: `revoke_authority` takes effect from `effective_from`. Attestations
+/// timestamped before it must still be accepted after the revocation is recorded,
+/// both for new records and for renewals.
+#[test]
+fn backdated_attestations_before_effective_from_are_accepted() {
+    let c = setup();
+    let client = TimestampingClient::new(&c.env, &c.id);
+    let hash = [15u8; 32];
+    let hash_b = BytesN::from_array(&c.env, &hash);
+
+    // Record 30 is timestamped and submitted before the revocation.
+    let issued = NOW - 1000;
+    client.submit_timestamp(
+        &30,
+        &hash_b,
+        &issued,
+        &c.tsa_pub,
+        &sign(&c.tsa, &c.env, TSA_DOMAIN, 30, &hash, issued),
+    );
+
+    // The key is revoked as of NOW - 500, after `issued`.
+    let effective_from = NOW - 500;
+    client.revoke_authority(&c.admin, &c.tsa_pub, &effective_from);
+    assert!(client.is_timestamp_valid(&30));
+
+    // A back-dated attestation before effective_from is still accepted.
+    let backdated = NOW - 800;
+    let backdated_sig = sign(&c.tsa, &c.env, TSA_DOMAIN, 31, &hash, backdated);
+    client.submit_timestamp(&31, &hash_b, &backdated, &c.tsa_pub, &backdated_sig);
+    assert_eq!(client.get_timestamped_record(&31).created_at, backdated);
+    assert!(client.is_timestamp_valid(&31));
+
+    // Renewing record 30 with a time before effective_from is also accepted.
+    let renewed = NOW - 600;
+    let renew_sig = sign(&c.tsa, &c.env, RENEWAL_DOMAIN, 30, &hash, renewed);
+    client.renew_timestamp(&30, &renewed, &c.tsa_pub, &renew_sig);
+    assert_eq!(client.get_timestamped_record(&30).last_timestamp, renewed);
+    assert!(client.is_timestamp_valid(&30));
+
+    // A time at or after effective_from is still refused.
+    let at_revocation = effective_from;
+    let late_sig = sign(&c.tsa, &c.env, TSA_DOMAIN, 32, &hash, at_revocation);
+    assert_eq!(
+        client.try_submit_timestamp(&32, &hash_b, &at_revocation, &c.tsa_pub, &late_sig),
+        Err(Ok(ContractError::AuthorityRevoked))
+    );
+}
+
 #[test]
 fn revocation_cannot_be_in_the_future_and_later_timestamps_survive() {
     let c = setup();
