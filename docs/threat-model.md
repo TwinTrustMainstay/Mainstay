@@ -250,6 +250,12 @@ Testnet configuration accidentally carried to mainnet (wrong admin, wrong thresh
 **Risk:** Low (admin is trusted)
 **Mitigation:** Admin is a trusted role. Configuration changes emit events. For mainnet, admin should be a multisig account, making unilateral config changes impossible.
 
+### EB-01: Engineer Bond Recovery Depends on the Admin Key
+**Description:** After a slash, `withdraw_bond` requires the engineer's good-job streak to reach `RECOVERY_STREAK`. The streak changes only through `record_performance`, which is admin-only. If the admin key is lost, or the admin is removed, a slashed engineer's remaining stake could never be withdrawn.
+
+**Risk:** Medium (loss of availability for slashed engineers' funds; no direct theft)
+**Mitigation:** `withdraw_bond` has a time-based exit. `SLASH_EXIT_SECS` (180 days) after the most recent slash, the streak requirement no longer applies and the engineer may withdraw. Each slash restarts the window. The admin can still delay an exit by slashing again, so the admin's power to restart the window is part of the residual risk. Operators should keep the admin under multisig control, as with EG-04.
+
 ---
 
 ## Risk Matrix Summary

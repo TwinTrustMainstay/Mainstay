@@ -17,6 +17,7 @@ Contract token, typically native XLM.
 | Recovery streak | `RECOVERY_STREAK` = 3 good jobs | Contract constant |
 | History cap | `MAX_HISTORY` = 50 events per engineer | Contract constant |
 | Dispute reason cap | `MAX_REASON_LEN` = 256 bytes | Contract constant |
+| Slash exit window | `SLASH_EXIT_SECS` = 180 days after the last slash | Contract constant |
 
 - **Bonding**: an engineer calls `post_bond`. Tokens move into the contract. The engineer is
   bonded once the balance is at or above `min_bond` and no dispute is open.
@@ -27,7 +28,9 @@ Contract token, typically native XLM.
   without penalty.
 - **Slashing**: `slash` moves part of the bond to the treasury. It also resets the streak.
 - **Recovery**: after any slash, the engineer must reach `RECOVERY_STREAK` consecutive good
-  jobs before withdrawing. Good performance is what restores withdrawal rights.
+  jobs before withdrawing. Good performance is what restores withdrawal rights. If the streak
+  does not recover, the engineer may withdraw once `SLASH_EXIT_SECS` (180 days) has passed since
+  the most recent slash. This exit does not depend on the admin, see threat model EB-01.
 - **Withdrawal**: `withdraw_bond` returns tokens. A remainder above zero must stay at or above
   `min_bond`, so the engineer either withdraws fully or keeps a valid bond.
 

@@ -2,7 +2,7 @@
 
 use crate::{
     DisputeOutcome, EngineerBond, EngineerBondClient, EventKind, DISPUTE_TIMEOUT_SECS, MAX_HISTORY,
-    MAX_REASON_LEN, RECOVERY_STREAK,
+    MAX_REASON_LEN, RECOVERY_STREAK, SLASH_EXIT_SECS,
 };
 use soroban_sdk::{
     testutils::{Address as _, Ledger as _},
@@ -549,6 +549,55 @@ fn withdrawal_allowed_after_dispute_deadline() {
     assert!(!bond.dispute_open);
     assert_eq!(bond.dispute_opened_at, 0);
     assert_eq!(ctx.token.balance(&eng), 1_000);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #8)")]
+fn slashed_withdrawal_blocked_just_before_slash_exit_window() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    env.ledger().set_timestamp(1_000);
+    ctx.client.slash(&ctx.admin, &eng, &100, &None);
+    env.ledger().set_timestamp(1_000 + SLASH_EXIT_SECS - 1);
+    ctx.client.withdraw_bond(&eng, &100);
+}
+
+#[test]
+fn slashed_engineer_withdraws_without_streak_after_slash_exit_window() {
+    // Admin never records good jobs (e.g. admin key lost). The time-based exit must still
+    // return the remaining stake to the engineer.
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    env.ledger().set_timestamp(1_000);
+    ctx.client.slash(&ctx.admin, &eng, &100, &None);
+    env.ledger().set_timestamp(1_000 + SLASH_EXIT_SECS);
+
+    ctx.client.withdraw_bond(&eng, &400);
+
+    let bond = ctx.client.get_bond(&eng);
+    assert_eq!(bond.staked, 0);
+    assert_eq!(bond.good_streak, 0);
+    assert_eq!(ctx.token.balance(&eng), 900);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #8)")]
+fn repeated_slash_restarts_slash_exit_window() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    env.ledger().set_timestamp(1_000);
+    ctx.client.slash(&ctx.admin, &eng, &100, &None);
+    env.ledger().set_timestamp(1_000 + SLASH_EXIT_SECS - 10);
+    ctx.client.slash(&ctx.admin, &eng, &50, &None);
+    // The first window has passed, but the second slash restarted it.
+    env.ledger().set_timestamp(1_000 + SLASH_EXIT_SECS);
+    ctx.client.withdraw_bond(&eng, &100);
 }
 
 #[test]

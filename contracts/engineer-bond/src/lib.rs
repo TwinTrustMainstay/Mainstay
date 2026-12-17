@@ -9,7 +9,9 @@
 //! Recovery rules:
 //! - A poor outcome resets the engineer's good-job streak to zero.
 //! - Once an engineer has been slashed, withdrawals are blocked until the streak reaches
-//!   [`RECOVERY_STREAK`]. Good performance is what restores withdrawal rights.
+//!   [`RECOVERY_STREAK`]. Good performance is what restores withdrawal rights. If the streak
+//!   never recovers (for example, the admin key is lost), withdrawal is allowed once
+//!   [`SLASH_EXIT_SECS`] has passed since the most recent slash.
 //! - An open dispute blocks withdrawal and makes the engineer not bonded. A dispute lapses
 //!   after [`DISPUTE_TIMEOUT_SECS`] so an unresolved dispute cannot lock the stake forever.
 //! - Slashing is refused while a dispute is open. A slash may be linked to a resolved dispute.
@@ -28,6 +30,15 @@ pub const RECOVERY_STREAK: u32 = 3;
 
 /// Seconds an open dispute blocks withdrawal before it lapses (30 days).
 pub const DISPUTE_TIMEOUT_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// Seconds after the most recent slash that a slashed engineer may withdraw without reaching
+/// [`RECOVERY_STREAK`] (180 days).
+///
+/// Recovery normally depends on the admin recording good jobs. If the admin key is lost or
+/// the admin is removed, that record can never be written, so without this exit a slashed
+/// engineer's stake would be locked forever. Once this window has passed since the last
+/// slash, the streak requirement no longer applies. See `docs/threat-model.md` (EB-01).
+pub const SLASH_EXIT_SECS: u64 = 180 * 24 * 60 * 60;
 
 /// Retention limit: maximum history entries kept per engineer.
 ///
@@ -110,6 +121,8 @@ pub struct Bond {
     pub dispute_opened_at: u64,
     /// Identifier of the most recently opened dispute; `0` if none has ever been opened.
     pub dispute_count: u32,
+    /// Ledger timestamp of the most recent slash; `0` if the engineer was never slashed.
+    pub last_slashed_at: u64,
 }
 
 /// A dispute against an engineer. `outcome` is `Pending` until it is resolved.
@@ -188,6 +201,7 @@ fn load_bond(env: &Env, engineer: &Address) -> Bond {
             dispute_open: false,
             dispute_opened_at: 0,
             dispute_count: 0,
+            last_slashed_at: 0,
         })
 }
 
@@ -407,6 +421,7 @@ impl EngineerBond {
         bond.staked -= amount;
         bond.slashed_total += amount;
         bond.good_streak = 0;
+        bond.last_slashed_at = env.ledger().timestamp();
         save_bond(&env, &engineer, &bond);
 
         let treasury: Address = env
@@ -426,7 +441,8 @@ impl EngineerBond {
     /// Blocked while a dispute is open, until [`DISPUTE_TIMEOUT_SECS`] has passed since it was
     /// opened. After that deadline the dispute lapses and withdrawal is allowed; its outcome
     /// stays `Pending`. After any slash, requires a good-job streak of at least
-    /// [`RECOVERY_STREAK`]. A non-zero remaining bond must stay at or above the minimum.
+    /// [`RECOVERY_STREAK`], unless [`SLASH_EXIT_SECS`] has passed since the most recent slash.
+    /// A non-zero remaining bond must stay at or above the minimum.
     pub fn withdraw_bond(env: Env, engineer: Address, amount: i128) {
         engineer.require_auth();
         if amount <= 0 {
@@ -446,7 +462,10 @@ impl EngineerBond {
             panic_with_error!(&env, ContractError::InsufficientBond);
         }
         if bond.slashed_total > 0 && bond.good_streak < RECOVERY_STREAK {
-            panic_with_error!(&env, ContractError::RecoveryIncomplete);
+            let exit_at = bond.last_slashed_at.saturating_add(SLASH_EXIT_SECS);
+            if env.ledger().timestamp() < exit_at {
+                panic_with_error!(&env, ContractError::RecoveryIncomplete);
+            }
         }
         let remaining = bond.staked - amount;
         if remaining > 0 && remaining < min_bond(&env) {
