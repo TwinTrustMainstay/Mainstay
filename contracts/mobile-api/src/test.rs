@@ -334,3 +334,55 @@ fn subscribe_and_unsubscribe_emit_events() {
         app
     );
 }
+
+#[test]
+fn sync_skips_a_missing_middle_entry_and_keeps_moving() {
+    use soroban_sdk::testutils::Events;
+    use soroban_sdk::TryFromVal;
+
+    let (env, id, admin) = setup();
+    let client = MobileApiClient::new(&env, &id);
+    let app = Address::generate(&env);
+    client.register_client(&app, &CURRENT_API_VERSION);
+    for i in 0..5u64 {
+        client.publish_change(&admin, &Symbol::new(&env, "maint"), &i, &hash(&env, i as u8));
+    }
+
+    // Remove seq 3 directly from storage to simulate a gap in the log.
+    env.as_contract(&id, || {
+        env.storage()
+            .persistent()
+            .remove(&crate::DataKey::Change(3));
+    });
+
+    // The gap no longer fails the call; the other records are returned.
+    let page = client.sync(&app, &0, &10);
+    let seqs: [u64; 4] = [1, 2, 4, 5];
+    assert_eq!(page.changes.len(), seqs.len() as u32);
+    for (i, seq) in seqs.iter().enumerate() {
+        assert_eq!(page.changes.get(i as u32).unwrap().seq, *seq);
+    }
+    assert_eq!(page.next_seq, 5);
+    assert!(!page.full_resync_required);
+
+    // The gap was reported on-chain.
+    let target = Symbol::new(&env, "GAP");
+    let reported = env.events().all().iter().any(|(addr, topics, data)| {
+        addr == id
+            && topics
+                .get(0)
+                .and_then(|v| Symbol::try_from_val(&env, &v).ok())
+                .map(|s| s == target)
+                .unwrap_or(false)
+            && u64::try_from_val(&env, &data).ok() == Some(3)
+    });
+    assert!(reported, "a skipped gap must emit a GAP event");
+
+    // A cursor that starts inside the gap, and a caught-up cursor, both work.
+    let inside = client.sync(&app, &2, &10);
+    assert_eq!(inside.changes.len(), 2);
+    assert_eq!(inside.changes.get(0).unwrap().seq, 4);
+    let caught_up = client.sync(&app, &page.next_seq, &10);
+    assert_eq!(caught_up.changes.len(), 0);
+    assert_eq!(caught_up.next_seq, 5);
+}

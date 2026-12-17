@@ -239,8 +239,13 @@ fn matches_topics(change: &ChangeRecord, topics: &Option<Vec<Symbol>>) -> bool {
 /// Reads a page of changes after `since_seq`.
 ///
 /// `topics` filters the results when present. Scanning stops at `limit`
-/// matches or `MAX_SCAN_PER_CALL` examined sequence numbers, whichever comes
-/// first, and `next_seq` marks how far the scan got.
+/// matches or `max_scan` examined sequence numbers, whichever comes first, and
+/// `next_seq` marks how far the scan got.
+///
+/// A sequence number inside the retained range with no stored record (a gap)
+/// is skipped and reported with a `GAP` event carrying the sequence number.
+/// It counts toward `max_scan` like any other entry, so a gap can never stall
+/// the cursor.
 fn read_page(
     env: &Env,
     since_seq: u64,
@@ -266,13 +271,19 @@ fn read_page(
     let mut seq = since_seq.saturating_add(1);
     let mut scanned = 0u64;
     while seq <= latest && changes.len() < limit && scanned < max_scan {
-        let change: ChangeRecord = env
+        match env
             .storage()
             .persistent()
-            .get(&DataKey::Change(seq))
-            .ok_or(ContractError::ChangeNotFound)?;
-        if matches_topics(&change, &topics) {
-            changes.push_back(change);
+            .get::<_, ChangeRecord>(&DataKey::Change(seq))
+        {
+            Some(change) => {
+                if matches_topics(&change, &topics) {
+                    changes.push_back(change);
+                }
+            }
+            None => {
+                env.events().publish((soroban_sdk::symbol_short!("GAP"),), seq);
+            }
         }
         cursor = seq;
         seq += 1;
