@@ -1,6 +1,7 @@
 use crate::{
     ContractError, MobileApi, MobileApiClient, CURRENT_API_VERSION, MAX_CHANGE_LOG_ENTRIES,
-    DEFAULT_RATE_LIMIT_REQUESTS, DEFAULT_RATE_LIMIT_WINDOW_SECS, MAX_PAGE_SIZE, MIN_API_VERSION,
+    DEFAULT_RATE_LIMIT_REQUESTS, DEFAULT_RATE_LIMIT_WINDOW_SECS, MAX_PAGE_SIZE,
+    MAX_SUBSCRIPTION_TOPICS, MIN_API_VERSION,
 };
 use soroban_sdk::testutils::{Address as _, Ledger};
 use soroban_sdk::{vec, Address, BytesN, Env, Symbol};
@@ -461,4 +462,102 @@ fn snapshot_survives_log_pruning_and_requires_registration() {
         client.try_get_snapshot_page(&stranger, &0, &10),
         Err(Ok(ContractError::ClientNotRegistered))
     );
+}
+
+#[test]
+fn topic_updates_from_two_devices_do_not_drop_each_other() {
+    let (env, id, admin) = setup();
+    let client = MobileApiClient::new(&env, &id);
+    let account = Address::generate(&env);
+    client.register_client(&account, &CURRENT_API_VERSION);
+
+    // Device A subscribes first. Device B then adds a topic. Device A still
+    // holds its old view, so it does not know about B's change.
+    let lien = Symbol::new(&env, "lien");
+    let maint = Symbol::new(&env, "maint");
+    let asset = Symbol::new(&env, "asset");
+    client.subscribe(&account, &vec![&env, lien.clone()]);
+    let after_b = client.add_topics(&account, &vec![&env, maint.clone()]);
+    assert_eq!(after_b.len(), 2);
+
+    // Device A, working from its stale view, adds one topic. B's topic must survive.
+    let after_a = client.add_topics(&account, &vec![&env, asset.clone()]);
+    assert!(after_a.contains(&lien));
+    assert!(after_a.contains(&maint));
+    assert!(after_a.contains(&asset));
+
+    // Device A drops a topic it no longer wants. B's topics stay.
+    let after_remove = client.remove_topics(&account, &vec![&env, lien.clone()]);
+    assert_eq!(after_remove.len(), 2);
+    assert!(!after_remove.contains(&lien));
+    assert_eq!(client.get_subscription(&account).unwrap(), after_remove);
+
+    // Notifications follow the merged subscription.
+    client.publish_change(&admin, &lien, &1, &hash(&env, 1));
+    client.publish_change(&admin, &maint, &2, &hash(&env, 2));
+    client.publish_change(&admin, &asset, &3, &hash(&env, 3));
+    let page = client.pull_notifications(&account, &0, &10);
+    assert_eq!(page.changes.len(), 2);
+    assert_eq!(page.changes.get(0).unwrap().asset_id, 2);
+    assert_eq!(page.changes.get(1).unwrap().asset_id, 3);
+}
+
+#[test]
+fn add_topics_ignores_duplicates_and_enforces_the_cap() {
+    let (env, id, _admin) = setup();
+    let client = MobileApiClient::new(&env, &id);
+    let app = Address::generate(&env);
+    client.register_client(&app, &CURRENT_API_VERSION);
+
+    let lien = Symbol::new(&env, "lien");
+    client.subscribe(&app, &vec![&env, lien.clone()]);
+    let same = client.add_topics(&app, &vec![&env, lien.clone(), lien.clone()]);
+    assert_eq!(same.len(), 1);
+
+    let empty: soroban_sdk::Vec<Symbol> = soroban_sdk::Vec::new(&env);
+    assert_eq!(
+        client.try_add_topics(&app, &empty),
+        Err(Ok(ContractError::InvalidTopics))
+    );
+
+    // Fill up to the cap, then one more must be refused and leave the list unchanged.
+    const FILLER: [&str; 15] = [
+        "t00", "t01", "t02", "t03", "t04", "t05", "t06", "t07", "t08", "t09", "t10", "t11",
+        "t12", "t13", "t14",
+    ];
+    let mut names = soroban_sdk::Vec::new(&env);
+    for name in FILLER.iter() {
+        names.push_back(Symbol::new(&env, name));
+    }
+    assert_eq!(FILLER.len() as u32, MAX_SUBSCRIPTION_TOPICS - 1);
+    let full = client.add_topics(&app, &names);
+    assert_eq!(full.len(), MAX_SUBSCRIPTION_TOPICS);
+    assert_eq!(
+        client.try_add_topics(&app, &vec![&env, Symbol::new(&env, "extra")]),
+        Err(Ok(ContractError::InvalidTopics))
+    );
+    assert_eq!(client.get_subscription(&app).unwrap().len(), MAX_SUBSCRIPTION_TOPICS);
+}
+
+#[test]
+fn remove_topics_requires_subscription_and_clears_when_empty() {
+    let (env, id, _admin) = setup();
+    let client = MobileApiClient::new(&env, &id);
+    let app = Address::generate(&env);
+    client.register_client(&app, &CURRENT_API_VERSION);
+
+    let lien = Symbol::new(&env, "lien");
+    assert_eq!(
+        client.try_remove_topics(&app, &vec![&env, lien.clone()]),
+        Err(Ok(ContractError::NoSubscription))
+    );
+
+    client.subscribe(&app, &vec![&env, lien.clone()]);
+    // Removing a topic that is not subscribed changes nothing.
+    let unchanged = client.remove_topics(&app, &vec![&env, Symbol::new(&env, "maint")]);
+    assert_eq!(unchanged.len(), 1);
+
+    let cleared = client.remove_topics(&app, &vec![&env, lien]);
+    assert_eq!(cleared.len(), 0);
+    assert!(client.get_subscription(&app).is_none());
 }

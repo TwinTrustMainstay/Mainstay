@@ -588,6 +588,82 @@ impl MobileApi {
         })
     }
 
+    /// Adds topics to the client's subscription and returns the full list.
+    ///
+    /// Only the named topics change, so a stale client cannot drop topics that
+    /// another device added. Topics already subscribed are ignored. Creates the
+    /// subscription if none exists.
+    pub fn add_topics(
+        env: Env,
+        client: Address,
+        topics: Vec<Symbol>,
+    ) -> Result<Vec<Symbol>, ContractError> {
+        client.require_auth();
+        require_registered(&env, &client)?;
+        consume_rate_limit(&env, &client)?;
+        if topics.is_empty() {
+            return Err(ContractError::InvalidTopics);
+        }
+        let key = DataKey::Subscription(client.clone());
+        let mut current: Vec<Symbol> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(Vec::new(&env));
+        for topic in topics.iter() {
+            if !current.contains(&topic) {
+                current.push_back(topic);
+            }
+        }
+        if current.len() > MAX_SUBSCRIPTION_TOPICS {
+            return Err(ContractError::InvalidTopics);
+        }
+        env.storage().persistent().set(&key, &current);
+        extend_persistent_ttl(&env, key);
+        env.events()
+            .publish((soroban_sdk::symbol_short!("SUB_ADD"), client), current.clone());
+        Ok(current)
+    }
+
+    /// Removes topics from the client's subscription and returns what remains.
+    ///
+    /// Only the named topics change. Topics that are not subscribed are ignored.
+    /// Removing the last topic deletes the subscription, as `unsubscribe` does.
+    /// Fails with `NoSubscription` when the client has no subscription.
+    pub fn remove_topics(
+        env: Env,
+        client: Address,
+        topics: Vec<Symbol>,
+    ) -> Result<Vec<Symbol>, ContractError> {
+        client.require_auth();
+        require_registered(&env, &client)?;
+        consume_rate_limit(&env, &client)?;
+        if topics.is_empty() {
+            return Err(ContractError::InvalidTopics);
+        }
+        let key = DataKey::Subscription(client.clone());
+        let current: Vec<Symbol> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ContractError::NoSubscription)?;
+        let mut remaining = Vec::new(&env);
+        for topic in current.iter() {
+            if !topics.contains(&topic) {
+                remaining.push_back(topic);
+            }
+        }
+        if remaining.is_empty() {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &remaining);
+            extend_persistent_ttl(&env, key);
+        }
+        env.events()
+            .publish((soroban_sdk::symbol_short!("SUB_DEL"), client), remaining.clone());
+        Ok(remaining)
+    }
+
     pub fn unsubscribe(env: Env, client: Address) -> Result<(), ContractError> {
         client.require_auth();
         require_registered(&env, &client)?;
