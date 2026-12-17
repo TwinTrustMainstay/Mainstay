@@ -1,9 +1,12 @@
 #![cfg(test)]
 
-use crate::{IncidentManagement, IncidentManagementClient, Severity, Status};
+use crate::{
+    IncidentManagement, IncidentManagementClient, Severity, Status, DUPLICATE_WINDOW_SECS,
+    MAX_OPEN_PER_REPORTER,
+};
 use soroban_sdk::{
-    symbol_short, testutils::Address as _, testutils::Events, vec, Address, Env, IntoVal, String,
-    TryFromVal,
+    symbol_short, testutils::Address as _, testutils::Events, testutils::Ledger as _, vec, Address,
+    Env, IntoVal, String, TryFromVal,
 };
 
 fn setup(env: &Env) -> (IncidentManagementClient<'_>, Address) {
@@ -15,9 +18,27 @@ fn setup(env: &Env) -> (IncidentManagementClient<'_>, Address) {
     (client, admin)
 }
 
+/// Advances the ledger clock past the duplicate-title window.
+fn advance_past_duplicate_window(env: &Env) {
+    let now = env.ledger().timestamp();
+    env.ledger().set_timestamp(now + DUPLICATE_WINDOW_SECS + 1);
+}
+
 fn open(env: &Env, client: &IncidentManagementClient, sev: Severity) -> u64 {
+    // Each helper-opened incident lands outside the duplicate window of the previous one,
+    // so tests that open several incidents get distinct ids.
+    advance_past_duplicate_window(env);
     let reporter = Address::generate(env);
     client.open_incident(&reporter, &String::from_str(env, "Generator outage"), &sev)
+}
+
+fn open_titled(
+    env: &Env,
+    client: &IncidentManagementClient,
+    reporter: &Address,
+    title: &str,
+) -> u64 {
+    client.open_incident(reporter, &String::from_str(env, title), &Severity::Sev3)
 }
 
 #[test]
@@ -254,6 +275,107 @@ fn add_action_item_emits_event() {
     assert_eq!(last.1, vec![&env, symbol_short!("inc_actn").into_val(&env)]);
     let data = <(u64, u32, Address)>::try_from_val(&env, &last.2).unwrap();
     assert_eq!(data, (id, item_id, owner));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #10)")]
+fn reporter_cannot_exceed_open_limit() {
+    let env = Env::default();
+    let (client, _admin) = setup(&env);
+    let reporter = Address::generate(&env);
+    for _ in 0..MAX_OPEN_PER_REPORTER {
+        advance_past_duplicate_window(&env);
+        open_titled(&env, &client, &reporter, "Busy reporter");
+    }
+    advance_past_duplicate_window(&env);
+    open_titled(&env, &client, &reporter, "one too many");
+}
+
+#[test]
+fn open_limit_is_per_reporter() {
+    let env = Env::default();
+    let (client, _admin) = setup(&env);
+    let busy = Address::generate(&env);
+    for _ in 0..MAX_OPEN_PER_REPORTER {
+        advance_past_duplicate_window(&env);
+        open_titled(&env, &client, &busy, "Busy reporter");
+    }
+    advance_past_duplicate_window(&env);
+    let other = Address::generate(&env);
+    let id = open_titled(&env, &client, &other, "Other reporter");
+    assert_eq!(id, u64::from(MAX_OPEN_PER_REPORTER) + 1);
+}
+
+#[test]
+fn closing_an_incident_frees_a_reporter_slot() {
+    let env = Env::default();
+    let (client, admin) = setup(&env);
+    let reporter = Address::generate(&env);
+    let mut ids = vec![&env];
+    for _ in 0..MAX_OPEN_PER_REPORTER {
+        advance_past_duplicate_window(&env);
+        let id = open_titled(&env, &client, &reporter, "Slot holder");
+        ids.push_back(id);
+    }
+
+    let first = ids.get(0).unwrap();
+    client.update_status(&admin, &first, &Status::Resolved);
+    client.update_status(&admin, &first, &Status::Closed);
+
+    advance_past_duplicate_window(&env);
+    let id = open_titled(&env, &client, &reporter, "Slot reused");
+    assert_eq!(client.get_incident(&id).reporter, reporter);
+}
+
+#[test]
+fn duplicate_title_within_window_returns_existing_id() {
+    let env = Env::default();
+    let (client, _admin) = setup(&env);
+    let reporter = Address::generate(&env);
+    let first = open_titled(&env, &client, &reporter, "Pump offline");
+
+    let now = env.ledger().timestamp();
+    env.ledger().set_timestamp(now + DUPLICATE_WINDOW_SECS);
+    let again = open_titled(&env, &client, &reporter, "Pump offline");
+
+    assert_eq!(again, first);
+    assert_eq!(client.get_incident_count(), 1);
+}
+
+#[test]
+fn duplicate_title_from_another_reporter_is_still_deduplicated() {
+    let env = Env::default();
+    let (client, _admin) = setup(&env);
+    let first = open_titled(&env, &client, &Address::generate(&env), "Grid fault");
+    let second = open_titled(&env, &client, &Address::generate(&env), "Grid fault");
+    assert_eq!(second, first);
+    assert_eq!(client.get_incident_count(), 1);
+}
+
+#[test]
+fn same_title_after_window_creates_a_new_incident() {
+    let env = Env::default();
+    let (client, _admin) = setup(&env);
+    let reporter = Address::generate(&env);
+    let first = open_titled(&env, &client, &reporter, "Pump offline");
+
+    advance_past_duplicate_window(&env);
+    let second = open_titled(&env, &client, &reporter, "Pump offline");
+
+    assert_ne!(second, first);
+    assert_eq!(client.get_incident_count(), 2);
+}
+
+#[test]
+fn duplicate_open_does_not_consume_reporter_slot() {
+    let env = Env::default();
+    let (client, _admin) = setup(&env);
+    let reporter = Address::generate(&env);
+    open_titled(&env, &client, &reporter, "Repeated alarm");
+    for _ in 0..(MAX_OPEN_PER_REPORTER * 2) {
+        open_titled(&env, &client, &reporter, "Repeated alarm");
+    }
+    assert_eq!(client.get_incident_count(), 1);
 }
 
 #[test]
