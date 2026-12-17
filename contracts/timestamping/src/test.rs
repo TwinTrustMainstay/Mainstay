@@ -21,9 +21,20 @@ struct Ctx {
 }
 
 fn setup() -> Ctx {
+    setup_with_min_persistent_ttl(None)
+}
+
+/// Like `setup`, but with a ledger minimum persistent TTL. Entries created during
+/// setup (the authority) get this TTL, so instance expiry can be tested on its own.
+fn setup_with_min_persistent_ttl(min_persistent_ttl: Option<u32>) -> Ctx {
     let env = Env::default();
     env.mock_all_auths();
-    env.ledger().with_mut(|l| l.timestamp = NOW);
+    env.ledger().with_mut(|l| {
+        l.timestamp = NOW;
+        if let Some(ttl) = min_persistent_ttl {
+            l.min_persistent_entry_ttl = ttl;
+        }
+    });
     let id = env.register(Timestamping, ());
     let admin = Address::generate(&env);
     let client = TimestampingClient::new(&env, &id);
@@ -480,6 +491,89 @@ fn tampered_renewal_signature_is_rejected() {
     let rec = client.get_timestamped_record(&21);
     assert_eq!(rec.last_timestamp, NOW);
     assert_eq!(rec.renewal_count, 0);
+}
+
+const ONE_DAY: u64 = 24 * 60 * 60;
+const LEDGERS_PER_DAY_TEST: u32 = 17_280;
+
+/// Moves the ledger forward by `days`, keeping the sequence and timestamp in step.
+fn advance_days(env: &Env, days: u32) {
+    env.ledger().with_mut(|l| {
+        l.sequence_number += days * LEDGERS_PER_DAY_TEST;
+        l.timestamp += u64::from(days) * ONE_DAY;
+    });
+}
+
+/// Instance TTL the contract sets (30 days), in ledgers. With the ledger minimum
+/// persistent TTL set to this, the authority stays live while the instance TTL is tested.
+const THIRTY_DAYS_LEDGERS: u32 = 30 * LEDGERS_PER_DAY_TEST;
+
+/// Issue #2102: a submission must keep instance storage alive. Without the
+/// extension, the instance expires 30 days after `initialize`, and the stored
+/// validity is lost.
+#[test]
+fn submission_extends_instance_ttl_so_validity_survives() {
+    let c = setup_with_min_persistent_ttl(Some(THIRTY_DAYS_LEDGERS));
+    let client = TimestampingClient::new(&c.env, &c.id);
+    let hash = [17u8; 32];
+    let hash_b = BytesN::from_array(&c.env, &hash);
+
+    // Day 25: the authority is still live, and the submission extends instance TTL.
+    advance_days(&c.env, 25);
+    let now = c.env.ledger().timestamp();
+    client.submit_timestamp(
+        &50,
+        &hash_b,
+        &now,
+        &c.tsa_pub,
+        &sign(&c.tsa, &c.env, TSA_DOMAIN, 50, &hash, now),
+    );
+
+    // Day 35: past the original 30-day TTL, but still readable.
+    advance_days(&c.env, 10);
+    assert_eq!(client.get_record_validity(), DEFAULT_RECORD_VALIDITY_SECS);
+}
+
+/// Issue #2102: admin writes also extend instance TTL.
+#[test]
+fn admin_write_extends_instance_ttl() {
+    let c = setup_with_min_persistent_ttl(Some(THIRTY_DAYS_LEDGERS));
+    let client = TimestampingClient::new(&c.env, &c.id);
+
+    // Day 25: an admin write extends the instance TTL.
+    advance_days(&c.env, 25);
+    client.set_record_validity(&c.admin, &ONE_YEAR);
+
+    // Day 35: past the original 30-day TTL, still readable with the admin's value.
+    advance_days(&c.env, 10);
+    assert_eq!(client.get_record_validity(), ONE_YEAR);
+}
+
+/// Issue #2102: a missing validity is an error. Records must not silently get the
+/// default five-year period in its place.
+#[test]
+fn missing_record_validity_is_an_error_not_the_default() {
+    let c = setup();
+    let client = TimestampingClient::new(&c.env, &c.id);
+    c.env.as_contract(&c.id, || {
+        c.env
+            .storage()
+            .instance()
+            .remove(&crate::DataKey::RecordValidity);
+    });
+
+    let hash = [18u8; 32];
+    let hash_b = BytesN::from_array(&c.env, &hash);
+    let sig = sign(&c.tsa, &c.env, TSA_DOMAIN, 51, &hash, NOW);
+    assert_eq!(
+        client.try_submit_timestamp(&51, &hash_b, &NOW, &c.tsa_pub, &sig),
+        Err(Ok(ContractError::RecordValidityMissing))
+    );
+    assert_eq!(
+        client.try_get_record_validity(),
+        Err(Ok(ContractError::RecordValidityMissing))
+    );
+    assert!(client.try_get_timestamped_record(&51).is_err());
 }
 
 /// Issue #2100: `verify_timestamp_signature` returns `false` for a stored record

@@ -62,6 +62,11 @@ The separate domain tags stop a creation attestation from being replayed as a re
   `InvalidSignature`, and `verify_timestamp_signature` returns `false` for a stored
   record whose signature no longer verifies. Signatures are checked in software
   because the host `ed25519_verify` aborts instead of returning a result.
+- **Storage TTL.** The record validity lives in instance storage. The contract extends its TTL on
+  admin writes and on each submission or renewal. If it still lapses, submissions fail with
+  `RecordValidityMissing` instead of using the default. Authority and record entries are
+  persistent. This contract does not extend their TTL, so operators must keep them alive
+  through the Stellar network's rent or restore process.
 - Authority history is capped at `MAX_HISTORY_ENTRIES` (200). When it is full,
   `add_authority`, `renew_authority` and `revoke_authority` fail with `HistoryFull`.
   Archive the history off-chain before it fills.

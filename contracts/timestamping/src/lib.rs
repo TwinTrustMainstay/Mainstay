@@ -47,6 +47,12 @@ pub const MAX_CLOCK_SKEW_SECS: u64 = 300;
 pub const MAX_HISTORY_ENTRIES: u32 = 200;
 /// Longest signed attestation message: the longest domain tag plus `record_id`, `record_hash` and `timestamp`.
 const MAX_MESSAGE_LEN: usize = 128;
+/// Approximate ledgers per day at the ~5 s ledger close time.
+const LEDGERS_PER_DAY: u32 = 17_280;
+/// Instance storage is extended once its remaining TTL drops below this (7 days).
+const INSTANCE_TTL_THRESHOLD: u32 = 7 * LEDGERS_PER_DAY;
+/// Instance storage TTL after each extension (30 days).
+const INSTANCE_TTL_EXTEND_TO: u32 = 30 * LEDGERS_PER_DAY;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -82,6 +88,9 @@ pub enum ContractError {
     InvalidRevocationTime = 16,
     /// The attestation's Ed25519 signature does not verify against the authority key.
     InvalidSignature = 17,
+    /// The stored record validity is missing, for example because instance storage expired.
+    /// Records are not given the default validity in its place.
+    RecordValidityMissing = 18,
 }
 
 #[contracttype]
@@ -133,6 +142,14 @@ enum DataKey {
     Record(u64),
 }
 
+/// Keeps instance storage (admin, record validity) alive. Called on admin writes
+/// and on submissions, so the stored validity cannot expire while the contract is in use.
+fn bump_instance(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+}
+
 fn require_admin(env: &Env, admin: &Address) -> Result<(), ContractError> {
     let stored: Address = env
         .storage()
@@ -143,14 +160,18 @@ fn require_admin(env: &Env, admin: &Address) -> Result<(), ContractError> {
     if *admin != stored {
         return Err(ContractError::UnauthorizedAdmin);
     }
+    bump_instance(env);
     Ok(())
 }
 
-fn record_validity(env: &Env) -> u64 {
+/// The validity period applied to new and renewed records. It is set in
+/// `initialize`, so a missing value means instance storage has lapsed. An error is
+/// returned rather than the default, so records are never given a validity the admin did not set.
+fn record_validity(env: &Env) -> Result<u64, ContractError> {
     env.storage()
         .instance()
         .get(&DataKey::RecordValidity)
-        .unwrap_or(DEFAULT_RECORD_VALIDITY_SECS)
+        .ok_or(ContractError::RecordValidityMissing)
 }
 
 fn load_authority(env: &Env, key: &BytesN<32>) -> Result<Authority, ContractError> {
@@ -245,6 +266,7 @@ impl Timestamping {
         env.storage()
             .instance()
             .set(&DataKey::RecordValidity, &DEFAULT_RECORD_VALIDITY_SECS);
+        bump_instance(&env);
         Ok(())
     }
 
@@ -260,7 +282,9 @@ impl Timestamping {
         Ok(())
     }
 
-    pub fn get_record_validity(env: Env) -> u64 {
+    /// Returns the validity period applied to records. Errors with
+    /// `RecordValidityMissing` if it is no longer stored.
+    pub fn get_record_validity(env: Env) -> Result<u64, ContractError> {
         record_validity(&env)
     }
 
@@ -406,6 +430,8 @@ impl Timestamping {
         if !ed25519_verifies(&msg, &authority, &signature) {
             return Err(ContractError::InvalidSignature);
         }
+        let validity = record_validity(&env)?;
+        bump_instance(&env);
 
         let record = TimestampedRecord {
             record_id,
@@ -416,7 +442,7 @@ impl Timestamping {
             last_timestamp: timestamp,
             renewal_count: 0,
             renewal_signature: None,
-            expires_at: timestamp + record_validity(&env),
+            expires_at: timestamp + validity,
         };
         env.storage().persistent().set(&record_key, &record);
         env.events()
@@ -459,11 +485,13 @@ impl Timestamping {
         if !ed25519_verifies(&msg, &authority, &signature) {
             return Err(ContractError::InvalidSignature);
         }
+        let validity = record_validity(&env)?;
+        bump_instance(&env);
 
         record.last_timestamp = timestamp;
         record.renewal_count += 1;
         record.renewal_signature = Some(signature);
-        record.expires_at = timestamp + record_validity(&env);
+        record.expires_at = timestamp + validity;
         env.storage().persistent().set(&record_key, &record);
         env.events()
             .publish((symbol_short!("TS_REN"), record_id), timestamp);
