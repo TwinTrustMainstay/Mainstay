@@ -395,6 +395,12 @@ The `governance` contract implements voting shares, proposals, quorum-based voti
 | 15 | `AlreadyExecuted` | The proposal has already been executed. |
 | 16 | `InsufficientBudget` | The treasury balance does not cover the funding grant at execution time. |
 | 17 | `TooManyVotes` | The proposal has reached the cap of 500 votes. |
+| 18 | `ProposalLimitReached` | The proposer already has 5 proposals open for voting. A slot frees when a proposal is finalized. |
+| 19 | `UnknownParameter` | The parameter name is not in the governable schema (`FEE_BPS`, `SLASH_BPS`, `HEARTBEAT`). |
+| 20 | `ParameterOutOfRange` | The parameter value is outside the bounds defined in the schema. |
+| 21 | `ExecutionDelayActive` | `execute_proposal` was called before `execution_delay_secs` elapsed after finalization. |
+| 22 | `TokenNotConfigured` | A treasury operation ran before the admin called `set_token`. |
+| 23 | `TreasuryNotEmpty` | `set_token` was called while the treasury still holds funds. The token can only change when the treasury is empty. |
 
 
 | `InsufficientShares` | Ask an admin to mint shares, or acquire them with `transfer_shares`. Proposals need at least `min_proposal_shares`. |

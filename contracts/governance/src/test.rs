@@ -1,11 +1,13 @@
 use super::*;
 use soroban_sdk::{
-    symbol_short, testutils::Address as _, testutils::Events as _, testutils::Ledger, Address, Env,
-    IntoVal, String, Symbol, TryFromVal,
+    symbol_short, testutils::Address as _, testutils::Events as _, testutils::Ledger, token,
+    Address, Env, IntoVal, String, Symbol, TryFromVal,
 };
 
 const T0: u64 = 10_000;
 const PERIOD: u64 = 1_000;
+/// Treasury tokens minted to the admin in `setup`.
+const ADMIN_FUNDS: i128 = 1_000_000;
 
 fn config() -> GovernanceConfig {
     GovernanceConfig {
@@ -21,16 +23,32 @@ struct Ctx<'a> {
     env: &'a Env,
     client: GovernanceClient<'a>,
     admin: Address,
+    /// Treasury token; the admin holds `ADMIN_FUNDS` of it.
+    token: Address,
 }
 
 fn setup(env: &Env) -> Ctx<'_> {
     env.mock_all_auths();
     env.ledger().with_mut(|li| li.timestamp = T0);
     let admin = Address::generate(env);
+    let token = env
+        .register_stellar_asset_contract_v2(admin.clone())
+        .address();
+    token::StellarAssetClient::new(env, &token).mint(&admin, &ADMIN_FUNDS);
     let id = env.register(Governance, ());
     let client = GovernanceClient::new(env, &id);
     client.initialize(&admin, &config());
-    Ctx { env, client, admin }
+    client.set_token(&admin, &token);
+    Ctx {
+        env,
+        client,
+        admin,
+        token,
+    }
+}
+
+fn token_balance(ctx: &Ctx, who: &Address) -> i128 {
+    token::Client::new(ctx.env, &ctx.token).balance(who)
 }
 
 fn holder(ctx: &Ctx, shares: u64) -> Address {
@@ -512,9 +530,10 @@ fn funding_execution_debits_treasury_ledger_and_emits_recipient() {
         (recipient.clone(), 120u64)
     );
 
-    // Ledger is debited by exactly the grant amount.
+    // Ledger is debited by exactly the grant amount, and the tokens reached the recipient.
     assert_eq!(ctx.client.get_treasury_balance(), 380);
-    // Accounting-only: the recipient's voting shares are untouched.
+    assert_eq!(token_balance(&ctx, &recipient), 120);
+    // The grant does not change the recipient's voting shares.
     assert_eq!(ctx.client.get_shares(&recipient), 0);
     assert_eq!(ctx.client.get_total_shares(), 100);
     // The grant is recorded in the proposal as executed.
@@ -540,6 +559,7 @@ fn execution_waits_for_delay_after_finalization() {
         env: &env,
         client,
         admin,
+        token: Address::generate(&env),
     };
 
     let a = holder(&ctx, 100);
@@ -607,13 +627,18 @@ fn last_event_data(env: &Env, topics: soroban_sdk::Vec<soroban_sdk::Val>) -> sor
 #[test]
 fn initialize_emits_config_with_no_previous_value() {
     let env = Env::default();
-    let ctx = setup(&env);
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let id = env.register(Governance, ());
+    let client = GovernanceClient::new(&env, &id);
+    client.initialize(&admin, &config());
 
+    // `env.events()` only covers the most recent invocation, so read it right after `initialize`.
     let topics = soroban_sdk::Vec::from_array(&env, [CONFIG_TOPIC.into_val(&env)]);
     let data = last_event_data(&env, topics);
     let payload: (Option<u64>, Option<GovernanceConfig>, GovernanceConfig) = data.into_val(&env);
     assert_eq!(payload, (None, None, config()));
-    assert_eq!(ctx.client.get_config(), config());
+    assert_eq!(client.get_config(), config());
 }
 
 #[test]
@@ -669,6 +694,81 @@ fn parameter_writes_emit_previous_and_new_values() {
     ctx.client.execute_proposal(&second);
     let payload: (u64, Option<u64>, u64) = last_event_data(&env, topics).into_val(&env);
     assert_eq!(payload, (second, Some(25), 40));
+}
+
+#[test]
+fn treasury_counter_matches_token_balance_through_funding_and_grants() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let contract = ctx.client.address.clone();
+    let a = holder(&ctx, 100);
+    let recipient = Address::generate(&env);
+
+    // Each step checks that the counter equals the contract's token balance.
+    let check = |ctx: &Ctx| {
+        assert_eq!(
+            ctx.client.get_treasury_balance() as i128,
+            token_balance(ctx, &contract)
+        );
+    };
+    check(&ctx);
+
+    ctx.client.fund_treasury(&ctx.admin, &500);
+    check(&ctx);
+    assert_eq!(token_balance(&ctx, &ctx.admin), ADMIN_FUNDS - 500);
+
+    let id = ctx.client.create_proposal(
+        &a,
+        &title(&env),
+        &ProposalKind::Funding(recipient.clone(), 120),
+    );
+    ctx.client.vote(&a, &id, &true);
+    at(&env, T0 + PERIOD);
+    ctx.client.finalize_proposal(&id);
+    ctx.client.execute_proposal(&id);
+    check(&ctx);
+    assert_eq!(ctx.client.get_treasury_balance(), 380);
+    assert_eq!(token_balance(&ctx, &recipient), 120);
+
+    ctx.client.fund_treasury(&ctx.admin, &80);
+    check(&ctx);
+}
+
+#[test]
+fn fund_treasury_requires_a_configured_token() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let id = env.register(Governance, ());
+    let client = GovernanceClient::new(&env, &id);
+    client.initialize(&admin, &config());
+
+    assert_eq!(
+        client.try_fund_treasury(&admin, &5),
+        Err(Ok(contract_err(ContractError::TokenNotConfigured)))
+    );
+    assert_eq!(client.get_treasury_balance(), 0);
+}
+
+#[test]
+fn token_can_only_change_while_treasury_is_empty() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let other_token = env
+        .register_stellar_asset_contract_v2(ctx.admin.clone())
+        .address();
+    let stranger = Address::generate(&env);
+
+    assert_eq!(
+        ctx.client.try_set_token(&stranger, &other_token),
+        Err(Ok(contract_err(ContractError::UnauthorizedAdmin)))
+    );
+
+    ctx.client.fund_treasury(&ctx.admin, &1);
+    assert_eq!(
+        ctx.client.try_set_token(&ctx.admin, &other_token),
+        Err(Ok(contract_err(ContractError::TreasuryNotEmpty)))
+    );
 }
 
 #[test]

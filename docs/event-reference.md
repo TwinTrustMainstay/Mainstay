@@ -407,7 +407,7 @@ Two events share this symbol. Their topics differ:
 - **Treasury credit**: `(Symbol("GOV_FUND"))`, data `(admin: Address, amount: u64)`. Emitted by `fund_treasury`.
 - **Funding grant**: `(Symbol("GOV_FUND"), proposal_id: u64)`, data `(recipient: Address, amount: u64)`. Emitted by `execute_proposal` for a `Funding` proposal.
 
-- **Use Cases**: Track treasury inflows and grants paid out. Payouts are made off-chain by the service that consumes this event.
+- **Use Cases**: Track treasury inflows and grants paid out. The treasury token has already moved when this event is emitted (issue #2117): `fund_treasury` transfers it from the admin into the contract, and a funding grant transfers it from the contract to the recipient.
 
 ### 8. `GOV_CFG` — Governance Configuration Changed
 

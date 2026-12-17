@@ -19,14 +19,19 @@
 //!   treasury budget ledger and emit a `GOV_FUND` event carrying the recipient and
 //!   amount.
 //!
-//! The treasury is an accounting ledger. This contract does not move tokens to a
-//! funding recipient. Payout is performed off-chain by whatever service consumes
-//! the `GOV_FUND` event. This is the accounting-only behaviour for issue #1946.
+//! * **Treasury**: the treasury counter is backed by a Stellar token set once by
+//!   the admin through `set_token`. `fund_treasury` transfers tokens from the admin
+//!   into the contract and credits the counter. Executing a funding grant transfers
+//!   tokens from the contract to the recipient and debits the counter. The counter
+//!   therefore equals the contract's balance of that token, as long as no tokens
+//!   are sent to the contract outside these paths (issue #2117). `set_token` can only
+//!   run while the treasury is empty, so the counter never refers to two balances.
+//!   A `GOV_FUND` event is emitted for both treasury credits and grants.
 
 use shared::require_admin;
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, Address,
-    Env, String, Symbol, Vec,
+    contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, token,
+    Address, Env, String, Symbol, Vec,
 };
 
 /// Maximum votes recorded per proposal. Bounds history storage and the duplicate-vote scan.
@@ -109,6 +114,10 @@ pub enum ContractError {
     ExecutionDelayActive = 21,
     /// Proposer already has `MAX_ACTIVE_PROPOSALS_PER_ADDRESS` open proposals.
     ProposalLimitReached = 18,
+    /// Treasury token has not been set with `set_token`.
+    TokenNotConfigured = 22,
+    /// The treasury token can only change while the treasury holds no funds.
+    TreasuryNotEmpty = 23,
 }
 
 /// Rejects governance settings that are out of range. Shared by `initialize`,
@@ -148,9 +157,9 @@ pub enum ProposalKind {
     /// Replace the governance configuration (voting period, quorum, approval
     /// threshold, proposal minimum, execution delay). Passed by vote like any other proposal.
     Config(GovernanceConfig),
-    /// Grant `amount` from the treasury budget to `recipient`. Accounting only: the
-    /// budget ledger is debited and a `GOV_FUND` event is emitted. No tokens move
-    /// on-chain.
+    /// Grant `amount` from the treasury to `recipient`. On execution the treasury
+    /// counter is debited, the treasury token is transferred to `recipient`, and a
+    /// `GOV_FUND` event is emitted.
     Funding(Address, u64),
 }
 
@@ -218,6 +227,8 @@ enum DataKey {
     /// Ledger timestamp until which the holder's shares are locked by a vote.
     LockedUntil(Address),
     Treasury,
+    /// Token contract that backs the treasury counter.
+    Token,
     NextProposalId,
     Proposal(u64),
     /// Number of the holder's proposals that have not yet been finalized.
@@ -276,6 +287,24 @@ fn load_config(env: &Env) -> GovernanceConfig {
         .instance()
         .get(&DataKey::Config)
         .unwrap_or_else(|| panic_with_error!(env, ContractError::NotInitialized))
+}
+
+/// The treasury token. Panics if `set_token` has not been called.
+fn load_token(env: &Env) -> token::Client<'_> {
+    let address: Address = env
+        .storage()
+        .instance()
+        .get(&DataKey::Token)
+        .unwrap_or_else(|| panic_with_error!(env, ContractError::TokenNotConfigured));
+    token::Client::new(env, &address)
+}
+
+/// The treasury budget counter.
+fn treasury_balance(env: &Env) -> u64 {
+    env.storage()
+        .instance()
+        .get(&DataKey::Treasury)
+        .unwrap_or(0)
 }
 
 fn balance_of(env: &Env, holder: &Address) -> u64 {
@@ -688,11 +717,12 @@ impl Governance {
     /// - [`ContractError::ProposalNotPassed`] if the proposal has not passed
     /// - [`ContractError::ExecutionDelayActive`] if `execution_delay_secs` has not elapsed since finalization
     /// - [`ContractError::InsufficientBudget`] if a funding grant exceeds the treasury balance
+    /// - [`ContractError::TokenNotConfigured`] if a funding grant is executed before `set_token`
     /// - [`ContractError::UnknownParameter`] / [`ContractError::ParameterOutOfRange`] if a
     ///   parameter change fails schema validation (re-checked at execution)
     ///
-    /// For a funding grant this debits the treasury ledger and emits a `GOV_FUND`
-    /// event with `(recipient, amount)`. It does not transfer tokens.
+    /// For a funding grant this debits the treasury counter, transfers the treasury
+    /// token to the recipient, and emits a `GOV_FUND` event with `(recipient, amount)`.
     pub fn execute_proposal(env: Env, proposal_id: u64) {
         let mut proposal = load_proposal(&env, proposal_id);
         if proposal.status == ProposalStatus::Executed {
@@ -727,14 +757,15 @@ impl Governance {
                 emit_param_change(&env, proposal_id, &name, before, value);
             }
             ProposalKind::Funding(recipient, amount) => {
-                let treasury: u64 = env
-                    .storage()
-                    .instance()
-                    .get(&DataKey::Treasury)
-                    .unwrap_or(0);
+                let treasury = treasury_balance(&env);
                 if amount > treasury {
                     panic_with_error!(&env, ContractError::InsufficientBudget);
                 }
+                load_token(&env).transfer(
+                    &env.current_contract_address(),
+                    &recipient,
+                    &(amount as i128),
+                );
                 env.storage()
                     .instance()
                     .set(&DataKey::Treasury, &(treasury - amount));
@@ -749,24 +780,36 @@ impl Governance {
         env.events().publish((EXECUTE_TOPIC, proposal_id), (now,));
     }
 
-    /// Admin-only: credit the treasury budget ledger. Funding grants draw from this balance.
+    /// Admin-only: set the token that backs the treasury. Only allowed while the
+    /// treasury counter is zero, so the counter always matches one token balance.
+    ///
+    /// # Panics
+    /// - [`ContractError::UnauthorizedAdmin`] if `admin` is not the stored admin
+    /// - [`ContractError::TreasuryNotEmpty`] if the treasury holds funds
+    pub fn set_token(env: Env, admin: Address, token: Address) {
+        require_admin_auth(&env, &admin);
+        if treasury_balance(&env) != 0 {
+            panic_with_error!(&env, ContractError::TreasuryNotEmpty);
+        }
+        env.storage().instance().set(&DataKey::Token, &token);
+    }
+
+    /// Admin-only: transfer `amount` of the treasury token from `admin` into the
+    /// contract and credit the treasury counter. Funding grants draw from this balance.
     ///
     /// # Panics
     /// - [`ContractError::UnauthorizedAdmin`] if `admin` is not the stored admin
     /// - [`ContractError::InvalidAmount`] if `amount` is zero
+    /// - [`ContractError::TokenNotConfigured`] if `set_token` has not been called
     pub fn fund_treasury(env: Env, admin: Address, amount: u64) {
         require_admin_auth(&env, &admin);
         if amount == 0 {
             panic_with_error!(&env, ContractError::InvalidAmount);
         }
-        let treasury: u64 = env
-            .storage()
-            .instance()
-            .get(&DataKey::Treasury)
-            .unwrap_or(0);
+        load_token(&env).transfer(&admin, &env.current_contract_address(), &(amount as i128));
         env.storage()
             .instance()
-            .set(&DataKey::Treasury, &(treasury + amount));
+            .set(&DataKey::Treasury, &(treasury_balance(&env) + amount));
         env.events().publish((FUND_TOPIC,), (admin, amount));
     }
 
@@ -806,12 +849,9 @@ impl Governance {
         total_shares(&env)
     }
 
-    /// Treasury budget remaining.
+    /// Treasury budget remaining. Equals the contract's balance of the treasury token.
     pub fn get_treasury_balance(env: Env) -> u64 {
-        env.storage()
-            .instance()
-            .get(&DataKey::Treasury)
-            .unwrap_or(0)
+        treasury_balance(&env)
     }
 
     /// Value of a platform parameter set by an executed proposal.
