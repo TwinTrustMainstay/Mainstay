@@ -528,6 +528,32 @@ impl EngineerBond {
             .unwrap_or_else(|| Vec::new(&env))
     }
 
+    /// Returns up to `limit` history entries for the engineer, oldest first, starting at
+    /// `offset`. `limit` is capped at [`MAX_HISTORY`]. An `offset` at or past the end of the
+    /// history returns an empty vector.
+    pub fn get_history_page(
+        env: Env,
+        engineer: Address,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<BondEvent> {
+        let history: Vec<BondEvent> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::History(engineer))
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut page = Vec::new(&env);
+        let end = offset
+            .saturating_add(limit.min(MAX_HISTORY))
+            .min(history.len());
+        let mut index = offset;
+        while index < end {
+            page.push_back(history.get(index).unwrap());
+            index += 1;
+        }
+        page
+    }
+
     /// Number of history entries dropped for this engineer because of [`MAX_HISTORY`].
     pub fn get_history_dropped(env: Env, engineer: Address) -> u32 {
         env.storage()

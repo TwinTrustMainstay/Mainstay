@@ -786,3 +786,96 @@ fn unpause_restores_state_changing_calls() {
     ctx.client.post_bond(&eng, &100);
     assert_eq!(ctx.client.get_bond(&eng).staked, 100);
 }
+
+/// Fills an engineer's history to [`MAX_HISTORY`] entries and beyond, then returns the engineer.
+fn engineer_with_full_history(ctx: &Ctx) -> Address {
+    let eng = funded_engineer(ctx, 1_000);
+    ctx.client.post_bond(&eng, &1);
+    for _ in 0..(MAX_HISTORY + 9) {
+        ctx.client.record_performance(&ctx.admin, &eng, &true);
+    }
+    eng
+}
+
+#[test]
+fn history_page_matches_full_history_at_max_length() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = engineer_with_full_history(&ctx);
+
+    let full = ctx.client.get_history(&eng);
+    assert_eq!(full.len(), MAX_HISTORY);
+    assert_eq!(ctx.client.get_history_page(&eng, &0, &MAX_HISTORY), full);
+}
+
+#[test]
+fn history_page_walks_the_whole_max_length_history() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = engineer_with_full_history(&ctx);
+    let full = ctx.client.get_history(&eng);
+
+    let page_size = 7;
+    let mut collected = soroban_sdk::Vec::new(&env);
+    let mut offset = 0;
+    loop {
+        let page = ctx.client.get_history_page(&eng, &offset, &page_size);
+        if page.is_empty() {
+            break;
+        }
+        assert!(page.len() <= page_size);
+        for event in page.iter() {
+            collected.push_back(event);
+        }
+        offset += page.len();
+    }
+    assert_eq!(collected, full);
+}
+
+#[test]
+fn history_page_last_page_is_partial() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = engineer_with_full_history(&ctx);
+    let full = ctx.client.get_history(&eng);
+
+    let tail = ctx.client.get_history_page(&eng, &(MAX_HISTORY - 3), &10);
+    assert_eq!(tail.len(), 3);
+    assert_eq!(tail.get(0).unwrap(), full.get(MAX_HISTORY - 3).unwrap());
+    assert_eq!(tail.get(2).unwrap(), full.get(MAX_HISTORY - 1).unwrap());
+}
+
+#[test]
+fn history_page_limit_is_capped_at_max_history() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = engineer_with_full_history(&ctx);
+
+    let page = ctx.client.get_history_page(&eng, &0, &u32::MAX);
+    assert_eq!(page.len(), MAX_HISTORY);
+}
+
+#[test]
+fn history_page_out_of_range_or_zero_limit_is_empty() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = engineer_with_full_history(&ctx);
+
+    assert!(ctx
+        .client
+        .get_history_page(&eng, &MAX_HISTORY, &10)
+        .is_empty());
+    assert!(ctx
+        .client
+        .get_history_page(&eng, &u32::MAX, &u32::MAX)
+        .is_empty());
+    assert!(ctx.client.get_history_page(&eng, &0, &0).is_empty());
+}
+
+#[test]
+fn history_page_for_unknown_engineer_is_empty() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let stranger = Address::generate(&env);
+    assert!(ctx.client.get_history_page(&stranger, &0, &10).is_empty());
+}

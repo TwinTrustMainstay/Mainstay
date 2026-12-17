@@ -37,6 +37,10 @@ Every bond movement and performance outcome is appended to the engineer's histor
 (`get_history`): posts, slashes, withdrawals, good and poor jobs, and dispute open and resolve.
 Entries are capped at 50 per engineer, and the oldest are dropped first.
 
+Long histories can be read in pages with `get_history_page(engineer, offset, limit)`, oldest
+first. `limit` is capped at 50. An `offset` past the end returns an empty list. Use
+`get_history_dropped` to see how many entries were removed by the cap.
+
 ## Operating guidance
 
 - Slash only for documented, verifiable failures: a disputed record that was upheld, or a
