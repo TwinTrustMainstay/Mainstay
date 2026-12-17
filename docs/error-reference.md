@@ -300,7 +300,7 @@ Errors returned by the `mobile-api` contract (`contracts/mobile-api`).
 | 7 | `InvalidLimit` | `limit` was 0 or above `MAX_PAGE_SIZE` (100). |
 | 8 | `InvalidTopics` | A subscription must have between 1 and `MAX_SUBSCRIPTION_TOPICS` (16) topics. |
 | 9 | `InvalidRateLimitConfig` | Rate-limit settings were outside the allowed bounds. |
-| 10 | `ChangeNotFound` | The sequence number is outside the retained change log. |
+| 10 | `ChangeNotFound` | The sequence number is outside the retained change log, or a `sync` / `pull_notifications` cursor is past `latest_seq`. |
 | 11 | `NoSubscription` | `pull_notifications` was called before `subscribe`. |
 
 ### Resolution guidance

@@ -262,6 +262,12 @@ fn read_page(
         });
     }
 
+    // A cursor past the head refers to a change that does not exist yet. Echoing
+    // it back as `next_seq` would report a position beyond `latest_seq`.
+    if since_seq > latest {
+        return Err(ContractError::ChangeNotFound);
+    }
+
     let mut cursor = since_seq;
     let mut seq = since_seq.saturating_add(1);
     let mut scanned = 0u64;

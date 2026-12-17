@@ -29,6 +29,8 @@ and API version negotiation. Heavy payloads stay off-chain, referenced by hash.
   If a client's cursor falls before that window, `sync` returns
   `full_resync_required = true` with no changes. The client must load a full
   snapshot from the off-chain API and restart from `latest_seq`.
+- A cursor *past* `latest_seq` is rejected with `ChangeNotFound`. It never
+  produces a `next_seq` beyond the head.
 
 ## Payload size
 

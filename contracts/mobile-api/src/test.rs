@@ -334,3 +334,29 @@ fn subscribe_and_unsubscribe_emit_events() {
         app
     );
 }
+
+#[test]
+fn sync_rejects_cursor_past_head() {
+    let (env, id, admin) = setup();
+    let client = MobileApiClient::new(&env, &id);
+    let app = Address::generate(&env);
+    client.register_client(&app, &CURRENT_API_VERSION);
+    client.publish_change(&admin, &Symbol::new(&env, "maint"), &1, &hash(&env, 1));
+    client.publish_change(&admin, &Symbol::new(&env, "maint"), &2, &hash(&env, 2));
+
+    // A cursor past the head must not come back as a `next_seq` beyond `latest_seq`.
+    assert_eq!(
+        client.try_sync(&app, &3, &10),
+        Err(Ok(ContractError::ChangeNotFound))
+    );
+    assert_eq!(
+        client.try_pull_notifications(&app, &3, &10),
+        Err(Ok(ContractError::NoSubscription))
+    );
+
+    // The head itself is still a valid, caught-up cursor.
+    let page = client.sync(&app, &2, &10);
+    assert_eq!(page.changes.len(), 0);
+    assert_eq!(page.next_seq, 2);
+    assert_eq!(page.latest_seq, 2);
+}
