@@ -346,6 +346,106 @@ fn authority_history_records_every_change() {
     );
 }
 
+/// Issue #2103: a revoked key can be reinstated. Timestamps it attested during its
+/// revoked period stay invalid, so reinstating a compromised key does not revive
+/// forged times. Times outside that period are accepted again.
+#[test]
+fn reinstated_authority_keeps_compromised_window_closed() {
+    let c = setup();
+    let client = TimestampingClient::new(&c.env, &c.id);
+
+    // A legitimate record from before the compromise.
+    let hash = [19u8; 32];
+    let hash_b = BytesN::from_array(&c.env, &hash);
+    let legit = NOW - 2000;
+    client.submit_timestamp(
+        &60,
+        &hash_b,
+        &legit,
+        &c.tsa_pub,
+        &sign(&c.tsa, &c.env, TSA_DOMAIN, 60, &hash, legit),
+    );
+
+    // A forged record at NOW - 500, then the key is revoked from NOW - 1000.
+    let forged = NOW - 500;
+    client.submit_timestamp(
+        &61,
+        &hash_b,
+        &forged,
+        &c.tsa_pub,
+        &sign(&c.tsa, &c.env, TSA_DOMAIN, 61, &hash, forged),
+    );
+    let compromised_from = NOW - 1000;
+    client.revoke_authority(&c.admin, &c.tsa_pub, &compromised_from);
+    assert!(!client.is_timestamp_valid(&61));
+
+    // Reinstate the key. The compromised period stays closed.
+    client.reactivate_authority(&c.admin, &c.tsa_pub, &(NOW + TEN_YEARS));
+    let auth = client.get_authority(&c.tsa_pub);
+    assert_eq!(auth.revoked_at, None);
+    assert_eq!(auth.valid_until, NOW + TEN_YEARS);
+    assert!(
+        client.is_timestamp_valid(&60),
+        "pre-compromise record lost validity"
+    );
+    assert!(
+        !client.is_timestamp_valid(&61),
+        "reinstatement revived a forged timestamp"
+    );
+
+    // The key cannot attest to a time inside the closed window...
+    let inside = NOW - 700;
+    let inside_sig = sign(&c.tsa, &c.env, TSA_DOMAIN, 62, &hash, inside);
+    assert_eq!(
+        client.try_submit_timestamp(&62, &hash_b, &inside, &c.tsa_pub, &inside_sig),
+        Err(Ok(ContractError::AuthorityRevoked))
+    );
+
+    // ...but can attest to a time after the closed window again.
+    let after = NOW;
+    let after_sig = sign(&c.tsa, &c.env, TSA_DOMAIN, 63, &hash, after);
+    client.submit_timestamp(&63, &hash_b, &after, &c.tsa_pub, &after_sig);
+    assert!(client.is_timestamp_valid(&63));
+
+    // The reinstatement is in the history.
+    let history = client.get_authority_history();
+    let last = history.get(history.len() - 1).unwrap();
+    assert_eq!(last.action, symbol_short!("reinstate"));
+    assert_eq!(last.valid_until, NOW + TEN_YEARS);
+}
+
+/// Issue #2103: only a revoked authority can be reinstated, and reinstatement needs
+/// a validity end in the future.
+#[test]
+fn reactivate_requires_revoked_authority_and_future_validity() {
+    let c = setup();
+    let client = TimestampingClient::new(&c.env, &c.id);
+    assert_eq!(
+        client.try_reactivate_authority(&c.admin, &c.tsa_pub, &(NOW + TEN_YEARS)),
+        Err(Ok(ContractError::AuthorityNotRevoked))
+    );
+
+    client.revoke_authority(&c.admin, &c.tsa_pub, &NOW);
+    assert_eq!(
+        client.try_reactivate_authority(&c.admin, &c.tsa_pub, &NOW),
+        Err(Ok(ContractError::InvalidAuthorityValidity))
+    );
+
+    let stranger = Address::generate(&c.env);
+    assert_eq!(
+        client.try_reactivate_authority(&stranger, &c.tsa_pub, &(NOW + TEN_YEARS)),
+        Err(Ok(ContractError::UnauthorizedAdmin))
+    );
+
+    // A reinstated key can be revoked again.
+    client.reactivate_authority(&c.admin, &c.tsa_pub, &(NOW + TEN_YEARS));
+    client.revoke_authority(&c.admin, &c.tsa_pub, &NOW);
+    assert_eq!(
+        client.try_reactivate_authority(&c.admin, &c.tsa_pub, &(NOW + TEN_YEARS)),
+        Ok(Ok(()))
+    );
+}
+
 #[test]
 fn validity_bounds_and_admin_only_changes() {
     let c = setup();

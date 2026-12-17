@@ -91,6 +91,8 @@ pub enum ContractError {
     /// The stored record validity is missing, for example because instance storage expired.
     /// Records are not given the default validity in its place.
     RecordValidityMissing = 18,
+    /// Only a revoked authority can be reinstated.
+    AuthorityNotRevoked = 19,
 }
 
 #[contracttype]
@@ -105,11 +107,20 @@ pub struct Authority {
     pub revoked_at: Option<u64>,
 }
 
+/// A period during which an authority was revoked and then reinstated. Times in
+/// `[from, until)` stay refused even after the key is back in service.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RevokedWindow {
+    pub from: u64,
+    pub until: u64,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AuthorityEvent {
     pub key: BytesN<32>,
-    /// `added`, `renewed`, or `revoked`.
+    /// `added`, `renewed`, `revoked`, or `reinstate`.
     pub action: Symbol,
     pub at: u64,
     pub valid_until: u64,
@@ -140,6 +151,8 @@ enum DataKey {
     Authority(BytesN<32>),
     History,
     Record(u64),
+    /// Closed revoked periods of an authority, recorded when it is reinstated.
+    Reinstated(BytesN<32>),
 }
 
 /// Keeps instance storage (admin, record validity) alive. Called on admin writes
@@ -229,18 +242,34 @@ fn attestation_message(
     msg
 }
 
+/// True if `authority` may not attest to `timestamp`. That is the case from its
+/// current `revoked_at` onward, and inside any period it was revoked for before being
+/// reinstated. Earlier times stay acceptable.
+fn in_revoked_window(env: &Env, authority: &Authority, timestamp: u64) -> bool {
+    if let Some(revoked_at) = authority.revoked_at {
+        if timestamp >= revoked_at {
+            return true;
+        }
+    }
+    let windows: Vec<RevokedWindow> = env
+        .storage()
+        .persistent()
+        .get(&DataKey::Reinstated(authority.key.clone()))
+        .unwrap_or(Vec::new(env));
+    windows
+        .iter()
+        .any(|w| w.from <= timestamp && timestamp < w.until)
+}
+
 /// Checks that `authority` may attest to `timestamp` at ledger time `now`.
 fn check_authority_window(
+    env: &Env,
     authority: &Authority,
     timestamp: u64,
     now: u64,
 ) -> Result<(), ContractError> {
-    // A revocation takes effect at `revoked_at`. Attestations timestamped before
-    // that remain acceptable, so a time the contract accepted is not refused later.
-    if let Some(revoked_at) = authority.revoked_at {
-        if timestamp >= revoked_at {
-            return Err(ContractError::AuthorityRevoked);
-        }
+    if in_revoked_window(env, authority, timestamp) {
+        return Err(ContractError::AuthorityRevoked);
     }
     if timestamp > authority.valid_until {
         return Err(ContractError::AuthorityExpired);
@@ -394,6 +423,59 @@ impl Timestamping {
         Ok(())
     }
 
+    /// Reinstates a revoked authority, valid until `valid_until`. Admin only.
+    ///
+    /// Policy: timestamps the authority attested to during its revoked period
+    /// (from its `revoked_at` up to the moment of reinstatement) stay invalid. So a
+    /// compromised key cannot have forged times revived by reinstating it. The key
+    /// can attest to other times again. The reinstatement is recorded in the history
+    /// with the `reinstate` action.
+    pub fn reactivate_authority(
+        env: Env,
+        admin: Address,
+        key: BytesN<32>,
+        valid_until: u64,
+    ) -> Result<(), ContractError> {
+        require_admin(&env, &admin)?;
+        let now = env.ledger().timestamp();
+        let mut authority = load_authority(&env, &key)?;
+        let revoked_at = authority
+            .revoked_at
+            .ok_or(ContractError::AuthorityNotRevoked)?;
+        if valid_until <= now {
+            return Err(ContractError::InvalidAuthorityValidity);
+        }
+
+        let window_key = DataKey::Reinstated(key.clone());
+        let mut windows: Vec<RevokedWindow> = env
+            .storage()
+            .persistent()
+            .get(&window_key)
+            .unwrap_or(Vec::new(&env));
+        windows.push_back(RevokedWindow {
+            from: revoked_at,
+            until: now,
+        });
+        env.storage().persistent().set(&window_key, &windows);
+
+        authority.revoked_at = None;
+        authority.valid_until = valid_until;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Authority(key.clone()), &authority);
+        append_history(
+            &env,
+            AuthorityEvent {
+                key: key.clone(),
+                action: symbol_short!("reinstate"),
+                at: now,
+                valid_until,
+            },
+        )?;
+        env.events().publish((symbol_short!("TSA_RST"),), key);
+        Ok(())
+    }
+
     pub fn get_authority(env: Env, key: BytesN<32>) -> Result<Authority, ContractError> {
         load_authority(&env, &key)
     }
@@ -424,7 +506,7 @@ impl Timestamping {
         }
         let auth = load_authority(&env, &authority)?;
         let now = env.ledger().timestamp();
-        check_authority_window(&auth, timestamp, now)?;
+        check_authority_window(&env, &auth, timestamp, now)?;
 
         let msg = attestation_message(&env, TSA_DOMAIN, record_id, &record_hash, timestamp);
         if !ed25519_verifies(&msg, &authority, &signature) {
@@ -473,7 +555,7 @@ impl Timestamping {
             return Err(ContractError::StaleRenewal);
         }
         let auth = load_authority(&env, &authority)?;
-        check_authority_window(&auth, timestamp, now)?;
+        check_authority_window(&env, &auth, timestamp, now)?;
 
         let msg = attestation_message(
             &env,
@@ -556,9 +638,6 @@ impl Timestamping {
             return Ok(false);
         }
         let auth = load_authority(&env, &record.authority)?;
-        Ok(match auth.revoked_at {
-            Some(revoked_at) => record.last_timestamp < revoked_at,
-            None => true,
-        })
+        Ok(!in_revoked_window(&env, &auth, record.last_timestamp))
     }
 }

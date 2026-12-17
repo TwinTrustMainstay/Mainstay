@@ -1,5 +1,7 @@
 # Maintenance Record Timestamping (`contracts/timestamping`)
 
+> **Last updated:** 2026-12-17 · **Doc version:** 0.1.0
+
 On-chain timestamps only reflect when a transaction was submitted, and whoever
 controls the submitting account can choose that moment. The timestamping
 contract accepts a creation time only when a **registered timestamp authority
@@ -9,8 +11,10 @@ and that proof stays valid across renewals and authority rotation.
 ## Trust model
 
 - The admin registers TSA **Ed25519** public keys with a validity window
-  (`add_authority`). Keys can be extended (`renew_authority`) and revoked
-  (`revoke_authority`). Every change is recorded in `get_authority_history`.
+  (`add_authority`). Keys can be extended (`renew_authority`) revoked
+  (`revoke_authority`), and reinstated after a revocation (`reactivate_authority`, see
+  [Key reinstatement policy](#key-reinstatement-policy)). Every change is recorded in
+  `get_authority_history`.
 - A TSA is trusted to sign the time it is given. The contract verifies the signature
   and does not check the clock.
 - Ed25519 is used because Soroban verifies it natively. RFC 3161 tokens use CMS/ASN.1
@@ -52,6 +56,31 @@ The separate domain tags stop a creation attestation from being replayed as a re
   time at or after it. Attestations to earlier times, including back-dated ones submitted
   after the revocation, are still accepted. Use a backdated `effective_from` when a key is known to have been compromised
   from some earlier point.
+
+## Key reinstatement policy
+
+A revoked key cannot be re-added with `add_authority` (it returns
+`AuthorityAlreadyExists`). The admin can reinstate it with `reactivate_authority(key,
+valid_until)` instead. This is for a key that was revoked in error or was repaired after a
+compromise, or for a key being rotated back into use.
+
+- **Only revoked keys.** `reactivate_authority` returns `AuthorityNotRevoked` for an
+  authority that is not revoked. It needs `valid_until` to be in the future.
+- **The revoked period stays closed.** When a key is reinstated, the period from its
+  `revoked_at` up to the reinstatement moment is kept as a closed window. Timestamps
+  inside that window stay invalid, so reinstating a compromised key cannot revive times
+  it signed while compromised. Records already invalidated by the revocation remain invalid.
+- **Other times are accepted again.** After reinstatement the key can attest to times
+  before its `revoked_at` (outside the closed window) and to times at or after the
+  reinstatement moment, within its new `valid_until`.
+- **History.** Each reinstatement is recorded in `get_authority_history` with the action
+  `reinstate`, and emits a `TSA_RST` event.
+
+**Runbook (key rotation).** Before reinstating a key, confirm it is clean. Check that the key
+is no longer held by an attacker and that the signing proxy has been rebuilt. Set
+`revoked_at` to the earliest time the key might have been compromised when revoking, so that
+the closed window covers that span. Then call `reactivate_authority` with a new `valid_until`.
+If the key cannot be trusted at all, register a new key with `add_authority` instead.
 
 ## Limits
 
