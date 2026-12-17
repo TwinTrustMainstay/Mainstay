@@ -251,10 +251,61 @@ fn add_action_item_emits_event() {
     let events = env.events().all();
     let last = events.last().unwrap();
     assert_eq!(last.0, client.address);
-    assert_eq!(
-        last.1,
-        vec![&env, symbol_short!("inc_actn").into_val(&env)]
-    );
+    assert_eq!(last.1, vec![&env, symbol_short!("inc_actn").into_val(&env)]);
     let data = <(u64, u32, Address)>::try_from_val(&env, &last.2).unwrap();
     assert_eq!(data, (id, item_id, owner));
+}
+
+#[test]
+fn update_severity_changes_severity_and_emits_audit_event() {
+    let env = Env::default();
+    let (client, admin) = setup(&env);
+    let id = open(&env, &client, Severity::Sev4);
+
+    client.update_severity(&admin, &id, &Severity::Sev1);
+
+    // Read events before any other contract call: `env.events().all()` reports only the
+    // most recent invocation.
+    let events = env.events().all();
+    let last = events.last().unwrap();
+    assert_eq!(last.0, client.address);
+    assert_eq!(last.1, vec![&env, symbol_short!("inc_sev").into_val(&env)]);
+    let data = <(u64, Severity, Severity)>::try_from_val(&env, &last.2).unwrap();
+    assert_eq!(data, (id, Severity::Sev4, Severity::Sev1));
+
+    assert_eq!(client.get_incident(&id).severity, Severity::Sev1);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #6)")]
+fn closed_minor_incident_cannot_be_upgraded_to_major_without_postmortem() {
+    let env = Env::default();
+    let (client, admin) = setup(&env);
+    let id = open(&env, &client, Severity::Sev3);
+    client.update_status(&admin, &id, &Status::Resolved);
+    client.update_status(&admin, &id, &Status::Closed);
+    // The postmortem requirement is re-checked against the new severity.
+    client.update_severity(&admin, &id, &Severity::Sev2);
+}
+
+#[test]
+fn closed_minor_incident_upgraded_to_major_after_postmortem_is_not_blocked() {
+    let env = Env::default();
+    let (client, admin) = setup(&env);
+    let id = open(&env, &client, Severity::Sev3);
+    client.update_status(&admin, &id, &Status::Resolved);
+    client.record_postmortem(&admin, &id, &String::from_str(&env, "Pump seal failed"));
+    client.update_status(&admin, &id, &Status::Closed);
+    client.update_severity(&admin, &id, &Severity::Sev1);
+    assert_eq!(client.get_incident(&id).severity, Severity::Sev1);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn non_admin_cannot_update_severity() {
+    let env = Env::default();
+    let (client, _admin) = setup(&env);
+    let id = open(&env, &client, Severity::Sev3);
+    let intruder = Address::generate(&env);
+    client.update_severity(&intruder, &id, &Severity::Sev1);
 }

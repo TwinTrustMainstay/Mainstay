@@ -214,6 +214,28 @@ impl IncidentManagement {
             .publish((symbol_short!("inc_stat"),), (id, status));
     }
 
+    /// Corrects the severity of an incident. Admin only. Incidents often start at a low
+    /// severity and are reclassified once their impact is known. The old and new values
+    /// are recorded in the `inc_sev` audit event. The postmortem requirement is checked
+    /// again against the new severity, so a `Closed` incident cannot be reclassified as
+    /// Sev1/Sev2 while it has no root cause.
+    pub fn update_severity(env: Env, admin: Address, id: u64, severity: Severity) {
+        require_stored_admin(&env, &admin);
+        let mut incident = load_incident(&env, id);
+
+        if incident.status == Status::Closed && is_major(severity) && incident.root_cause.is_empty()
+        {
+            panic_with_error!(&env, ContractError::PostmortemRequired);
+        }
+
+        let old = incident.severity;
+        incident.severity = severity;
+        save_incident(&env, &incident);
+
+        env.events()
+            .publish((symbol_short!("inc_sev"),), (id, old, severity));
+    }
+
     /// Reopens a `Resolved` incident after a regression. Admin only. A non-empty `reason`
     /// is required. The incident keeps its id, its recorded postmortem and its history, so
     /// the link to the original postmortem is not lost. `resolved_at` is cleared until the

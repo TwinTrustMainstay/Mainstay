@@ -27,6 +27,10 @@ Open ──► Mitigated ──► Resolved ──► Closed
 
 Invalid transitions (for example `Open` → `Closed`) are rejected by the contract.
 
+### Correcting severity
+
+Severity is set when the incident is opened and can be corrected later with `update_severity` (admin only). Each change emits an `inc_sev` event with the old and new severity, so the audit trail keeps both values. The postmortem requirement is checked again after a change: a `Closed` incident cannot be moved to Sev1/Sev2 until it has a recorded root cause.
+
 ## Postmortem (root-cause analysis)
 
 1. Within five working days of `Resolved`, the incident owner drafts a blameless postmortem covering timeline, impact, root cause, and detection gaps.
