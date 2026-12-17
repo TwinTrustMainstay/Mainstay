@@ -1,5 +1,7 @@
 # Maintenance Record Timestamping (`contracts/timestamping`)
 
+> **Last updated:** 2026-12-17 · **Doc version:** 0.1.0
+
 On-chain timestamps only reflect when a transaction was submitted, and whoever
 controls the submitting account can choose that moment. The timestamping
 contract accepts a creation time only when a **registered timestamp authority
@@ -51,6 +53,13 @@ The separate domain tags stop a creation attestation from being replayed as a re
   past. Timestamps at or after it become invalid, and the authority can issue nothing
   new. Use a backdated `effective_from` when a key is known to have been compromised
   from some earlier point.
+- **Renewing records under a revoked authority.** One rule governs both
+  `is_timestamp_valid` and `renew_timestamp`: a record is valid while its latest
+  timestamp is before `revoked_at`, and a renewal is accepted only if its time is
+  before `revoked_at`. A record created before a revocation can therefore be renewed,
+  and it stays valid as long as the renewal is also before the revocation. A renewal at
+  or after `revoked_at` fails with `AuthorityRevoked`, and so does a record whose
+  latest timestamp is already at or after it, since that record is already invalid.
 
 ## Limits
 

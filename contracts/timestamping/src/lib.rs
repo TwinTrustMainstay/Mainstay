@@ -185,6 +185,7 @@ fn attestation_message(
 }
 
 /// Checks that `authority` may attest to `timestamp` at ledger time `now`.
+/// Used for creation: a revoked authority can issue nothing new.
 fn check_authority_window(
     authority: &Authority,
     timestamp: u64,
@@ -193,6 +194,29 @@ fn check_authority_window(
     if authority.revoked_at.is_some() {
         return Err(ContractError::AuthorityRevoked);
     }
+    check_time_window(authority, timestamp, now)
+}
+
+/// Checks that `authority` may renew a record to `timestamp` at ledger time `now`.
+///
+/// Renewal follows the same rule `is_timestamp_valid` applies to a record: a
+/// revoked authority may renew only to a time strictly before `revoked_at`.
+/// Renewals at or after the revocation time are rejected, and so is any record
+/// whose latest timestamp is already at or after it.
+fn check_renewal_window(
+    authority: &Authority,
+    timestamp: u64,
+    now: u64,
+) -> Result<(), ContractError> {
+    if let Some(revoked_at) = authority.revoked_at {
+        if timestamp >= revoked_at {
+            return Err(ContractError::AuthorityRevoked);
+        }
+    }
+    check_time_window(authority, timestamp, now)
+}
+
+fn check_time_window(authority: &Authority, timestamp: u64, now: u64) -> Result<(), ContractError> {
     if timestamp > authority.valid_until {
         return Err(ContractError::AuthorityExpired);
     }
@@ -394,7 +418,8 @@ impl Timestamping {
     }
 
     /// Extends a record with a later TSA attestation. The record must not have
-    /// expired. The new time must be later than `last_timestamp`.
+    /// expired. The new time must be later than `last_timestamp`. If the
+    /// authority has been revoked, the renewal time must be before `revoked_at`.
     pub fn renew_timestamp(
         env: Env,
         record_id: u64,
@@ -416,7 +441,7 @@ impl Timestamping {
             return Err(ContractError::StaleRenewal);
         }
         let auth = load_authority(&env, &authority)?;
-        check_authority_window(&auth, timestamp, now)?;
+        check_renewal_window(&auth, timestamp, now)?;
 
         let msg = attestation_message(
             &env,

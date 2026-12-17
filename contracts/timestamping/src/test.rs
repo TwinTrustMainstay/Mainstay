@@ -385,3 +385,70 @@ fn invalid_signature_returns_contract_error_not_host_panic() {
     // The rejected attestation must not leave a record behind.
     assert!(client.try_get_timestamped_record(&9).is_err());
 }
+
+/// #2098: a record created before a revocation must keep the validity that
+/// `is_timestamp_valid` reports, and renewing it must be possible while the
+/// renewal time is still before `revoked_at`.
+#[test]
+fn renewal_before_revocation_is_accepted_and_keeps_record_valid() {
+    let c = setup();
+    let client = TimestampingClient::new(&c.env, &c.id);
+    let hash = [20u8; 32];
+    let hash_b = BytesN::from_array(&c.env, &hash);
+    let created = NOW - 1000;
+    client.submit_timestamp(
+        &20,
+        &hash_b,
+        &created,
+        &c.tsa_pub,
+        &sign(&c.tsa, &c.env, TSA_DOMAIN, 20, &hash, created),
+    );
+    client.revoke_authority(&c.admin, &c.tsa_pub, &(NOW - 500));
+    assert!(client.is_timestamp_valid(&20));
+
+    // At the revocation time itself the renewal is rejected.
+    let at_revocation = NOW - 500;
+    let boundary_sig = sign(&c.tsa, &c.env, RENEWAL_DOMAIN, 20, &hash, at_revocation);
+    assert_eq!(
+        client.try_renew_timestamp(&20, &at_revocation, &c.tsa_pub, &boundary_sig),
+        Err(Ok(ContractError::AuthorityRevoked))
+    );
+
+    // Before the revocation time, the renewal is accepted and the record stays valid.
+    let before = NOW - 600;
+    let renew_sig = sign(&c.tsa, &c.env, RENEWAL_DOMAIN, 20, &hash, before);
+    client.renew_timestamp(&20, &before, &c.tsa_pub, &renew_sig);
+    let rec = client.get_timestamped_record(&20);
+    assert_eq!(rec.last_timestamp, before);
+    assert_eq!(rec.renewal_count, 1);
+    assert!(client.is_timestamp_valid(&20));
+    assert!(client.verify_timestamp_signature(&20));
+}
+
+/// #2098: a record whose latest timestamp is at or after revocation is reported
+/// invalid, and it cannot be renewed either.
+#[test]
+fn renewal_after_revocation_is_rejected_for_records_issued_after_it() {
+    let c = setup();
+    let client = TimestampingClient::new(&c.env, &c.id);
+    let hash = [21u8; 32];
+    let hash_b = BytesN::from_array(&c.env, &hash);
+    let created = NOW - 400;
+    client.submit_timestamp(
+        &21,
+        &hash_b,
+        &created,
+        &c.tsa_pub,
+        &sign(&c.tsa, &c.env, TSA_DOMAIN, 21, &hash, created),
+    );
+    client.revoke_authority(&c.admin, &c.tsa_pub, &(NOW - 500));
+    assert!(!client.is_timestamp_valid(&21));
+
+    let renewal = NOW - 300;
+    let renew_sig = sign(&c.tsa, &c.env, RENEWAL_DOMAIN, 21, &hash, renewal);
+    assert_eq!(
+        client.try_renew_timestamp(&21, &renewal, &c.tsa_pub, &renew_sig),
+        Err(Ok(ContractError::AuthorityRevoked))
+    );
+    assert_eq!(client.get_timestamped_record(&21).renewal_count, 0);
+}
