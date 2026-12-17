@@ -1,6 +1,7 @@
 #![cfg(test)]
 
-use crate::{IncidentManagement, IncidentManagementClient, Severity, Status};
+use crate::{DataKey, IncidentManagement, IncidentManagementClient, Severity, Status};
+use soroban_sdk::testutils::storage::Instance as _;
 use soroban_sdk::{
     symbol_short, testutils::Address as _, testutils::Events, vec, Address, Env, IntoVal, String,
     TryFromVal,
@@ -251,10 +252,34 @@ fn add_action_item_emits_event() {
     let events = env.events().all();
     let last = events.last().unwrap();
     assert_eq!(last.0, client.address);
-    assert_eq!(
-        last.1,
-        vec![&env, symbol_short!("inc_actn").into_val(&env)]
-    );
+    assert_eq!(last.1, vec![&env, symbol_short!("inc_actn").into_val(&env)]);
     let data = <(u64, u32, Address)>::try_from_val(&env, &last.2).unwrap();
     assert_eq!(data, (id, item_id, owner));
+}
+
+#[test]
+fn instance_storage_ttl_is_extended_on_incident_writes() {
+    let env = Env::default();
+    let (client, _admin) = setup(&env);
+    open(&env, &client, Severity::Sev3);
+
+    let ttl = env.as_contract(&client.address, || env.storage().instance().get_ttl());
+    assert!(ttl >= shared::TTL_THRESHOLD);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #10)")]
+fn ids_are_never_reused_when_the_counter_is_lost() {
+    let env = Env::default();
+    let (client, _admin) = setup(&env);
+    let first = open(&env, &client, Severity::Sev3);
+    assert_eq!(first, 1);
+
+    // Simulate the id counter expiring while the persistent incident record survives.
+    env.as_contract(&client.address, || {
+        env.storage().instance().remove(&DataKey::NextId);
+    });
+
+    // Opening again would reuse id 1 and overwrite the existing incident. It must be refused.
+    open(&env, &client, Severity::Sev1);
 }

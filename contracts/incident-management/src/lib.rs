@@ -11,7 +11,7 @@
 #[cfg(test)]
 mod test;
 
-use shared::{extend_persistent_ttl, require_admin};
+use shared::{extend_persistent_ttl, require_admin, TTL_TARGET, TTL_THRESHOLD};
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, Address,
     Env, String, Vec,
@@ -39,6 +39,11 @@ pub enum ContractError {
     EmptyField = 8,
     /// Caller is not the owner of the action item.
     NotActionItemOwner = 9,
+    /// A new incident would reuse an id that already holds a record. This means the id
+    /// counter has fallen out of step with storage, so the write is refused.
+    IncidentIdExists = 10,
+    /// The incident is `Closed`, so its records can no longer change.
+    IncidentClosed = 11,
 }
 
 /// Incident severity. Lower numbers are more severe.
@@ -112,10 +117,32 @@ fn load_incident(env: &Env, id: u64) -> Incident {
         .unwrap_or_else(|| panic_with_error!(env, ContractError::IncidentNotFound))
 }
 
+/// Instance storage holds the id counter and the admin. It shares one TTL, so every write
+/// refreshes it. Otherwise the counter could expire while incident records still exist.
+fn extend_instance_ttl(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(TTL_THRESHOLD, TTL_TARGET);
+}
+
+/// Stores a newly opened incident. Refuses to overwrite an id that already has a record.
+fn create_incident(env: &Env, incident: &Incident) {
+    if env
+        .storage()
+        .persistent()
+        .has(&DataKey::Incident(incident.id))
+    {
+        panic_with_error!(env, ContractError::IncidentIdExists);
+    }
+    save_incident(env, incident);
+}
+
+/// Writes an existing incident back to storage. Callers load the incident first.
 fn save_incident(env: &Env, incident: &Incident) {
     let key = DataKey::Incident(incident.id);
     env.storage().persistent().set(&key, incident);
     extend_persistent_ttl(env, key);
+    extend_instance_ttl(env);
 }
 
 fn load_action_items(env: &Env, id: u64) -> Vec<ActionItem> {
@@ -129,6 +156,7 @@ fn save_action_items(env: &Env, id: u64, items: &Vec<ActionItem>) {
     let key = DataKey::ActionItems(id);
     env.storage().persistent().set(&key, items);
     extend_persistent_ttl(env, key);
+    extend_instance_ttl(env);
 }
 
 fn require_stored_admin(env: &Env, admin: &Address) {
@@ -151,6 +179,7 @@ impl IncidentManagement {
         }
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::NextId, &1u64);
+        extend_instance_ttl(&env);
     }
 
     /// Opens a new incident. Any signed reporter may open one. Returns the incident id.
@@ -172,7 +201,7 @@ impl IncidentManagement {
             root_cause: String::from_str(&env, ""),
             reopen_count: 0,
         };
-        save_incident(&env, &incident);
+        create_incident(&env, &incident);
         env.storage().instance().set(&DataKey::NextId, &(id + 1));
 
         env.events()
