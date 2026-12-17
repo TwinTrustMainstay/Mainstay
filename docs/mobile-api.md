@@ -45,8 +45,10 @@ set by the admin with `set_rate_limit` within the bounds
 grid, and the previous grid window still counts toward the estimate in proportion
 to how much of it overlaps the last `window_secs`, so a burst at the end of one
 window cannot be repeated at the start of the next. `sync`, `pull_notifications`
-and `subscribe` count against the window. `unsubscribe` is not rate limited. Clients
-must authenticate, so the limit cannot be bypassed by changing arguments.
+and `subscribe` count against the window. Requests that fail validation (an out-of-range
+`limit`, invalid topics, or a `pull_notifications` call without a subscription) are rejected
+before they are charged. `unsubscribe` is not rate limited. Clients must authenticate, so
+the limit cannot be bypassed by changing arguments.
 
 ## Versioning policy
 

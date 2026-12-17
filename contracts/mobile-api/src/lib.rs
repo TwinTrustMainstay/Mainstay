@@ -498,8 +498,9 @@ impl MobileApi {
     ) -> Result<SyncPage, ContractError> {
         client.require_auth();
         require_registered(&env, &client)?;
-        consume_rate_limit(&env, &client)?;
+        // Validate before charging, so a malformed request does not use up quota (issue #2147).
         validate_limit(limit)?;
+        consume_rate_limit(&env, &client)?;
         read_page(&env, since_seq, limit, None, MAX_SCAN_PER_CALL)
     }
 
@@ -507,10 +508,11 @@ impl MobileApi {
     pub fn subscribe(env: Env, client: Address, topics: Vec<Symbol>) -> Result<(), ContractError> {
         client.require_auth();
         require_registered(&env, &client)?;
-        consume_rate_limit(&env, &client)?;
+        // Validate before charging, so a malformed request does not use up quota (issue #2147).
         if topics.is_empty() || topics.len() > MAX_SUBSCRIPTION_TOPICS {
             return Err(ContractError::InvalidTopics);
         }
+        consume_rate_limit(&env, &client)?;
         let key = DataKey::Subscription(client.clone());
         env.storage().persistent().set(&key, &topics);
         extend_persistent_ttl(&env, key);
@@ -550,13 +552,14 @@ impl MobileApi {
     ) -> Result<SyncPage, ContractError> {
         client.require_auth();
         require_registered(&env, &client)?;
-        consume_rate_limit(&env, &client)?;
+        // Validate and look up the subscription before charging the window (issue #2147).
         validate_limit(limit)?;
         let topics: Vec<Symbol> = env
             .storage()
             .persistent()
-            .get(&DataKey::Subscription(client))
+            .get(&DataKey::Subscription(client.clone()))
             .ok_or(ContractError::NoSubscription)?;
+        consume_rate_limit(&env, &client)?;
         read_page(&env, since_seq, limit, Some(topics), MAX_SCAN_PER_CALL)
     }
 }
