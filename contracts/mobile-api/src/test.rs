@@ -386,3 +386,79 @@ fn sync_skips_a_missing_middle_entry_and_keeps_moving() {
     assert_eq!(caught_up.changes.len(), 0);
     assert_eq!(caught_up.next_seq, 5);
 }
+
+#[test]
+fn snapshot_returns_latest_record_per_asset_in_pages() {
+    let (env, id, admin) = setup();
+    let client = MobileApiClient::new(&env, &id);
+    let app = Address::generate(&env);
+    client.register_client(&app, &CURRENT_API_VERSION);
+
+    client.publish_change(&admin, &Symbol::new(&env, "asset"), &1, &hash(&env, 1));
+    client.publish_change(&admin, &Symbol::new(&env, "asset"), &2, &hash(&env, 2));
+    client.publish_change(&admin, &Symbol::new(&env, "lien"), &1, &hash(&env, 9));
+
+    let first = client.get_snapshot_page(&app, &0, &1);
+    assert_eq!(first.latest_seq, 3);
+    assert_eq!(first.entries.len(), 1);
+    let entry = first.entries.get(0).unwrap();
+    assert_eq!(entry.asset_id, 1);
+    assert_eq!(entry.seq, 3);
+    assert_eq!(entry.payload_hash, hash(&env, 9));
+    assert!(!first.done);
+
+    let second = client.get_snapshot_page(&app, &first.next_cursor, &1);
+    assert_eq!(second.entries.get(0).unwrap().asset_id, 2);
+    assert!(second.done);
+
+    // Past the end: empty and done, not an error.
+    let past = client.get_snapshot_page(&app, &second.next_cursor, &1);
+    assert_eq!(past.entries.len(), 0);
+    assert!(past.done);
+
+    assert_eq!(
+        client.try_get_snapshot_page(&app, &0, &0),
+        Err(Ok(ContractError::InvalidLimit))
+    );
+}
+
+#[test]
+fn snapshot_survives_log_pruning_and_requires_registration() {
+    let (env, id, admin) = setup();
+    let client = MobileApiClient::new(&env, &id);
+    let app = Address::generate(&env);
+    client.register_client(&app, &CURRENT_API_VERSION);
+
+    let total = MAX_CHANGE_LOG_ENTRIES + 5;
+    for i in 0..total {
+        client.publish_change(&admin, &Symbol::new(&env, "asset"), &i, &hash(&env, 7));
+    }
+    // The first change has been pruned from the log, but its asset is still in the snapshot.
+    assert!(client.try_get_change(&1).is_err());
+
+    let mut cursor = 0u32;
+    let mut count = 0u32;
+    let mut first_asset_seen = false;
+    loop {
+        let page = client.get_snapshot_page(&app, &cursor, &MAX_PAGE_SIZE);
+        for entry in page.entries.iter() {
+            count += 1;
+            if entry.asset_id == 0 {
+                first_asset_seen = entry.seq == 1;
+            }
+        }
+        if page.done {
+            assert_eq!(page.latest_seq, total);
+            break;
+        }
+        cursor = page.next_cursor;
+    }
+    assert_eq!(count as u64, total);
+    assert!(first_asset_seen);
+
+    let stranger = Address::generate(&env);
+    assert_eq!(
+        client.try_get_snapshot_page(&stranger, &0, &10),
+        Err(Ok(ContractError::ClientNotRegistered))
+    );
+}

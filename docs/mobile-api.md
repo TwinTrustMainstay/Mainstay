@@ -27,8 +27,60 @@ and API version negotiation. Heavy payloads stay off-chain, referenced by hash.
   applied, so syncing is idempotent.
 - The contract keeps the most recent `MAX_CHANGE_LOG_ENTRIES` (1000) changes.
   If a client's cursor falls before that window, `sync` returns
-  `full_resync_required = true` with no changes. The client must load a full
-  snapshot from the off-chain API and restart from `latest_seq`.
+  `full_resync_required = true` with no changes. The client follows the resync
+  protocol below.
+
+## Resync protocol
+
+Use this when `sync` returns `full_resync_required = true`, or when the client
+has no stored cursor (for example after a reinstall or a local database loss).
+
+1. Call `get_snapshot_page(client, cursor, limit)` with `cursor = 0` and
+   `limit = MAX_PAGE_SIZE`. Save the `latest_seq` from this first page as
+   `snapshot_seq`.
+2. Apply each entry. An entry is the latest change for one asset. Keep it only
+   if its `seq` is higher than the `seq` already held for that asset.
+3. Pass `next_cursor` back as `cursor` until `done` is true. The asset index is
+   append-only, so pages never skip or repeat an asset, even if the admin
+   publishes changes during the walk.
+4. Call `sync(client, snapshot_seq, MAX_PAGE_SIZE)` repeatedly until
+   `changes` is empty. Apply each change with the same higher-`seq` rule.
+   Entries from step 3 can already include changes after `snapshot_seq`, so
+   replaying them is safe.
+5. Save the final `next_seq` as the cursor.
+
+If step 4 returns `full_resync_required` again, the log moved past
+`snapshot_seq` during the rebuild. Restart from step 1.
+
+Snapshot entries come from a per-asset record that is kept after the change log
+is pruned, so a snapshot is available even when the history is gone. Each
+snapshot page counts as one request against the client's rate limit.
+
+## Topic management
+
+`subscribe` replaces the whole topic list. Two devices that share a client
+address can overwrite each other's topics that way. Use these calls instead:
+
+- `add_topics(client, topics)` adds topics and returns the full list. Topics
+  already subscribed are ignored. The total is still capped at
+  `MAX_SUBSCRIPTION_TOPICS`.
+- `remove_topics(client, topics)` removes topics and returns the remaining
+  list. Topics not subscribed are ignored. Removing the last topic deletes the
+  subscription, as `unsubscribe` does. Requires an existing subscription
+  (`NoSubscription` otherwise).
+
+Each call changes only the topics it names, so a stale device cannot drop a
+topic another device added.
+
+## Pause
+
+The admin can call `pause(admin)` to stop the contract during an incident. While
+paused, every state-changing call and every read that returns change data
+(`register_client`, `publish_change`, `subscribe`, `add_topics`,
+`remove_topics`, `unsubscribe`, `sync`, `pull_notifications`,
+`get_snapshot_page`) fails with `Paused`. `unpause(admin)` lifts it. Admin
+settings (`set_rate_limit`) and view functions (`get_change`,
+`get_latest_seq`, `get_client`, `get_subscription`, `is_paused`) still work.
 
 ## Payload size
 

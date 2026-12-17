@@ -132,6 +132,21 @@ pub struct SyncPage {
     pub full_resync_required: bool,
 }
 
+/// One page of the current-state snapshot. See `get_snapshot_page`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotPage {
+    /// Latest change record for each asset in this page, in index order.
+    pub entries: Vec<ChangeRecord>,
+    /// Pass as `cursor` on the next call. Only meaningful when `done` is false.
+    pub next_cursor: u32,
+    /// Latest sequence number when this page was served. The client takes the
+    /// value from its first page (`cursor == 0`) as the `since_seq` for catch-up.
+    pub latest_seq: u64,
+    /// True when this page reaches the end of the snapshot.
+    pub done: bool,
+}
+
 #[contracttype]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RateWindow {
@@ -150,6 +165,14 @@ enum DataKey {
     Client(Address),
     Subscription(Address),
     Window(Address),
+    /// Latest change record for an asset. Kept after the change log is pruned,
+    /// so a snapshot does not depend on the retained history.
+    AssetState(u64),
+    /// Append-only list of asset ids, one per asset that has ever changed.
+    /// Snapshot paging walks this list, so pages never skip or repeat an asset.
+    AssetIndex(u32),
+    /// Number of entries in the asset index.
+    AssetCount,
 }
 
 fn bump_instance(env: &Env) {
@@ -163,6 +186,10 @@ fn latest_seq(env: &Env) -> u64 {
         .instance()
         .get(&DataKey::LatestSeq)
         .unwrap_or(0)
+}
+
+fn asset_count(env: &Env) -> u32 {
+    env.storage().instance().get(&DataKey::AssetCount).unwrap_or(0)
 }
 
 fn first_seq(env: &Env) -> u64 {
@@ -439,6 +466,20 @@ impl MobileApi {
         extend_persistent_ttl(&env, key);
         env.storage().instance().set(&DataKey::LatestSeq, &seq);
 
+        // Keep the current state per asset so snapshots survive pruning.
+        let state_key = DataKey::AssetState(asset_id);
+        if !env.storage().persistent().has(&state_key) {
+            let count = asset_count(&env);
+            let index_key = DataKey::AssetIndex(count);
+            env.storage().persistent().set(&index_key, &asset_id);
+            extend_persistent_ttl(&env, index_key);
+            env.storage()
+                .instance()
+                .set(&DataKey::AssetCount, &(count + 1));
+        }
+        env.storage().persistent().set(&state_key, &change);
+        extend_persistent_ttl(&env, state_key);
+
         // Prune the oldest record once the log is full. Clients whose cursor
         // falls behind the pruned range get `full_resync_required`.
         let mut first = first_seq(&env);
@@ -500,6 +541,51 @@ impl MobileApi {
             topics,
         );
         Ok(())
+    }
+
+    /// Returns one page of the current-state snapshot, for clients that have
+    /// lost their history.
+    ///
+    /// Each entry is the latest change for one asset. Walk the pages by passing
+    /// `next_cursor` back until `done` is true. Entries carry their `seq`, so
+    /// the client keeps whichever record has the higher `seq` when it applies
+    /// them. Then it calls `sync` from the `latest_seq` of the first page to
+    /// catch up. See the resync protocol in `docs/mobile-api.md`.
+    pub fn get_snapshot_page(
+        env: Env,
+        client: Address,
+        cursor: u32,
+        limit: u32,
+    ) -> Result<SnapshotPage, ContractError> {
+        client.require_auth();
+        require_registered(&env, &client)?;
+        consume_rate_limit(&env, &client)?;
+        validate_limit(limit)?;
+
+        let total = asset_count(&env);
+        let mut entries = Vec::new(&env);
+        let mut idx = cursor;
+        while idx < total && entries.len() < limit {
+            let asset_id: u64 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::AssetIndex(idx))
+                .ok_or(ContractError::ChangeNotFound)?;
+            let state: ChangeRecord = env
+                .storage()
+                .persistent()
+                .get(&DataKey::AssetState(asset_id))
+                .ok_or(ContractError::ChangeNotFound)?;
+            entries.push_back(state);
+            idx += 1;
+        }
+
+        Ok(SnapshotPage {
+            entries,
+            next_cursor: idx,
+            latest_seq: latest_seq(&env),
+            done: idx >= total,
+        })
     }
 
     pub fn unsubscribe(env: Env, client: Address) -> Result<(), ContractError> {
