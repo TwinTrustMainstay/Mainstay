@@ -94,7 +94,8 @@ capped at `MAX_PAGE_SIZE` (100).
 Each registered client has a fixed window (default 60 requests per 60 seconds),
 set by the admin with `set_rate_limit` within the bounds
 `1..=10_000` requests and `1..=86_400` seconds. `sync`, `pull_notifications`,
-`subscribe` and `unsubscribe` count against the window. Clients must
+`get_snapshot_page`, `subscribe`, `add_topics`, `remove_topics` and
+`unsubscribe` count against the window. Calls refused with `Paused` do not. Clients must
 authenticate, so the limit cannot be bypassed by changing arguments.
 
 ## Versioning policy

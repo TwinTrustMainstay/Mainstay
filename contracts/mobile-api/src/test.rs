@@ -346,7 +346,12 @@ fn sync_skips_a_missing_middle_entry_and_keeps_moving() {
     let app = Address::generate(&env);
     client.register_client(&app, &CURRENT_API_VERSION);
     for i in 0..5u64 {
-        client.publish_change(&admin, &Symbol::new(&env, "maint"), &i, &hash(&env, i as u8));
+        client.publish_change(
+            &admin,
+            &Symbol::new(&env, "maint"),
+            &i,
+            &hash(&env, i as u8),
+        );
     }
 
     // Remove seq 3 directly from storage to simulate a gap in the log.
@@ -522,8 +527,8 @@ fn add_topics_ignores_duplicates_and_enforces_the_cap() {
 
     // Fill up to the cap, then one more must be refused and leave the list unchanged.
     const FILLER: [&str; 15] = [
-        "t00", "t01", "t02", "t03", "t04", "t05", "t06", "t07", "t08", "t09", "t10", "t11",
-        "t12", "t13", "t14",
+        "t00", "t01", "t02", "t03", "t04", "t05", "t06", "t07", "t08", "t09", "t10", "t11", "t12",
+        "t13", "t14",
     ];
     let mut names = soroban_sdk::Vec::new(&env);
     for name in FILLER.iter() {
@@ -536,7 +541,10 @@ fn add_topics_ignores_duplicates_and_enforces_the_cap() {
         client.try_add_topics(&app, &vec![&env, Symbol::new(&env, "extra")]),
         Err(Ok(ContractError::InvalidTopics))
     );
-    assert_eq!(client.get_subscription(&app).unwrap().len(), MAX_SUBSCRIPTION_TOPICS);
+    assert_eq!(
+        client.get_subscription(&app).unwrap().len(),
+        MAX_SUBSCRIPTION_TOPICS
+    );
 }
 
 #[test]
@@ -560,4 +568,105 @@ fn remove_topics_requires_subscription_and_clears_when_empty() {
     let cleared = client.remove_topics(&app, &vec![&env, lien]);
     assert_eq!(cleared.len(), 0);
     assert!(client.get_subscription(&app).is_none());
+}
+
+#[test]
+fn pause_refuses_every_write_and_change_read() {
+    let (env, id, admin) = setup();
+    let client = MobileApiClient::new(&env, &id);
+    let app = Address::generate(&env);
+    client.register_client(&app, &CURRENT_API_VERSION);
+    let lien = Symbol::new(&env, "lien");
+    client.subscribe(&app, &vec![&env, lien.clone()]);
+    client.publish_change(&admin, &lien, &1, &hash(&env, 1));
+
+    client.pause(&admin);
+    assert!(client.is_paused());
+
+    let stranger = Address::generate(&env);
+    // Writes.
+    assert_eq!(
+        client.try_register_client(&stranger, &CURRENT_API_VERSION),
+        Err(Ok(ContractError::Paused))
+    );
+    assert_eq!(
+        client.try_publish_change(&admin, &lien, &2, &hash(&env, 2)),
+        Err(Ok(ContractError::Paused))
+    );
+    assert_eq!(
+        client.try_subscribe(&app, &vec![&env, lien.clone()]),
+        Err(Ok(ContractError::Paused))
+    );
+    assert_eq!(
+        client.try_add_topics(&app, &vec![&env, Symbol::new(&env, "maint")]),
+        Err(Ok(ContractError::Paused))
+    );
+    assert_eq!(
+        client.try_remove_topics(&app, &vec![&env, lien.clone()]),
+        Err(Ok(ContractError::Paused))
+    );
+    assert_eq!(client.try_unsubscribe(&app), Err(Ok(ContractError::Paused)));
+    // Reads.
+    assert_eq!(
+        client.try_sync(&app, &0, &10),
+        Err(Ok(ContractError::Paused))
+    );
+    assert_eq!(
+        client.try_pull_notifications(&app, &0, &10),
+        Err(Ok(ContractError::Paused))
+    );
+    assert_eq!(
+        client.try_get_snapshot_page(&app, &0, &10),
+        Err(Ok(ContractError::Paused))
+    );
+
+    // Views and admin settings still work.
+    assert_eq!(client.get_latest_seq(), 1);
+    assert_eq!(client.get_change(&1).seq, 1);
+    assert!(client.get_subscription(&app).is_some());
+    client.set_rate_limit(&admin, &30, &60);
+}
+
+#[test]
+fn pause_and_unpause_are_admin_only_and_restore_service() {
+    let (env, id, admin) = setup();
+    let client = MobileApiClient::new(&env, &id);
+    let app = Address::generate(&env);
+    client.register_client(&app, &CURRENT_API_VERSION);
+    let stranger = Address::generate(&env);
+
+    assert!(client.try_pause(&stranger).is_err());
+    assert!(client.try_unpause(&stranger).is_err());
+    assert!(!client.is_paused());
+
+    client.pause(&admin);
+    assert_eq!(
+        client.try_sync(&app, &0, &10),
+        Err(Ok(ContractError::Paused))
+    );
+
+    client.unpause(&admin);
+    assert!(!client.is_paused());
+    client.publish_change(&admin, &Symbol::new(&env, "maint"), &1, &hash(&env, 1));
+    assert_eq!(client.sync(&app, &0, &10).changes.len(), 1);
+}
+
+#[test]
+fn pause_does_not_consume_rate_limit() {
+    let (env, id, admin) = setup();
+    let client = MobileApiClient::new(&env, &id);
+    client.set_rate_limit(&admin, &1, &60);
+    let app = Address::generate(&env);
+    client.register_client(&app, &CURRENT_API_VERSION);
+
+    client.pause(&admin);
+    for _ in 0..3 {
+        assert_eq!(
+            client.try_sync(&app, &0, &1),
+            Err(Ok(ContractError::Paused))
+        );
+    }
+    client.unpause(&admin);
+    // The single budgeted request is still available after unpausing.
+    assert!(client.try_sync(&app, &0, &1).is_ok());
 }

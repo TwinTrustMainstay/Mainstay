@@ -71,6 +71,8 @@ pub enum ContractError {
     ChangeNotFound = 10,
     /// `pull_notifications` was called without a subscription.
     NoSubscription = 11,
+    /// The contract is paused by the admin. Writes and change reads are refused.
+    Paused = 12,
 }
 
 impl From<SharedContractError> for ContractError {
@@ -173,6 +175,8 @@ enum DataKey {
     AssetIndex(u32),
     /// Number of entries in the asset index.
     AssetCount,
+    /// Set by `pause`, cleared by `unpause`.
+    Paused,
 }
 
 fn bump_instance(env: &Env) {
@@ -188,8 +192,25 @@ fn latest_seq(env: &Env) -> u64 {
         .unwrap_or(0)
 }
 
+fn is_paused(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get(&DataKey::Paused)
+        .unwrap_or(false)
+}
+
+fn ensure_not_paused(env: &Env) -> Result<(), ContractError> {
+    if is_paused(env) {
+        return Err(ContractError::Paused);
+    }
+    Ok(())
+}
+
 fn asset_count(env: &Env) -> u32 {
-    env.storage().instance().get(&DataKey::AssetCount).unwrap_or(0)
+    env.storage()
+        .instance()
+        .get(&DataKey::AssetCount)
+        .unwrap_or(0)
 }
 
 fn first_seq(env: &Env) -> u64 {
@@ -309,7 +330,8 @@ fn read_page(
                 }
             }
             None => {
-                env.events().publish((soroban_sdk::symbol_short!("GAP"),), seq);
+                env.events()
+                    .publish((soroban_sdk::symbol_short!("GAP"),), seq);
             }
         }
         cursor = seq;
@@ -376,6 +398,7 @@ impl MobileApi {
         api_version: u32,
     ) -> Result<u32, ContractError> {
         client.require_auth();
+        ensure_not_paused(&env)?;
         if api_version < MIN_API_VERSION {
             return Err(ContractError::UnsupportedApiVersion);
         }
@@ -436,6 +459,34 @@ impl MobileApi {
         Ok(())
     }
 
+    /// Stops writes and change reads. Admin only.
+    ///
+    /// While paused, `register_client`, `publish_change`, `subscribe`,
+    /// `add_topics`, `remove_topics`, `unsubscribe`, `sync`,
+    /// `pull_notifications` and `get_snapshot_page` fail with `Paused`.
+    pub fn pause(env: Env, admin: Address) -> Result<(), ContractError> {
+        require_admin(&env, &admin)?;
+        env.storage().instance().set(&DataKey::Paused, &true);
+        bump_instance(&env);
+        env.events()
+            .publish((soroban_sdk::symbol_short!("PAUSED"),), admin);
+        Ok(())
+    }
+
+    /// Lifts a pause set by `pause`. Admin only.
+    pub fn unpause(env: Env, admin: Address) -> Result<(), ContractError> {
+        require_admin(&env, &admin)?;
+        env.storage().instance().set(&DataKey::Paused, &false);
+        bump_instance(&env);
+        env.events()
+            .publish((soroban_sdk::symbol_short!("UNPAUSED"),), admin);
+        Ok(())
+    }
+
+    pub fn is_paused(env: Env) -> bool {
+        is_paused(&env)
+    }
+
     pub fn get_rate_limit(env: Env) -> RateLimitConfig {
         rate_limit_config(&env)
     }
@@ -452,6 +503,7 @@ impl MobileApi {
         payload_hash: BytesN<32>,
     ) -> Result<u64, ContractError> {
         require_admin(&env, &admin)?;
+        ensure_not_paused(&env)?;
 
         let seq = latest_seq(&env) + 1;
         let change = ChangeRecord {
@@ -519,6 +571,7 @@ impl MobileApi {
         limit: u32,
     ) -> Result<SyncPage, ContractError> {
         client.require_auth();
+        ensure_not_paused(&env)?;
         require_registered(&env, &client)?;
         consume_rate_limit(&env, &client)?;
         validate_limit(limit)?;
@@ -528,6 +581,7 @@ impl MobileApi {
     /// Subscribes the client to a set of change kinds. Replaces any earlier subscription.
     pub fn subscribe(env: Env, client: Address, topics: Vec<Symbol>) -> Result<(), ContractError> {
         client.require_auth();
+        ensure_not_paused(&env)?;
         require_registered(&env, &client)?;
         consume_rate_limit(&env, &client)?;
         if topics.is_empty() || topics.len() > MAX_SUBSCRIPTION_TOPICS {
@@ -558,6 +612,7 @@ impl MobileApi {
         limit: u32,
     ) -> Result<SnapshotPage, ContractError> {
         client.require_auth();
+        ensure_not_paused(&env)?;
         require_registered(&env, &client)?;
         consume_rate_limit(&env, &client)?;
         validate_limit(limit)?;
@@ -599,6 +654,7 @@ impl MobileApi {
         topics: Vec<Symbol>,
     ) -> Result<Vec<Symbol>, ContractError> {
         client.require_auth();
+        ensure_not_paused(&env)?;
         require_registered(&env, &client)?;
         consume_rate_limit(&env, &client)?;
         if topics.is_empty() {
@@ -620,8 +676,10 @@ impl MobileApi {
         }
         env.storage().persistent().set(&key, &current);
         extend_persistent_ttl(&env, key);
-        env.events()
-            .publish((soroban_sdk::symbol_short!("SUB_ADD"), client), current.clone());
+        env.events().publish(
+            (soroban_sdk::symbol_short!("SUB_ADD"), client),
+            current.clone(),
+        );
         Ok(current)
     }
 
@@ -636,6 +694,7 @@ impl MobileApi {
         topics: Vec<Symbol>,
     ) -> Result<Vec<Symbol>, ContractError> {
         client.require_auth();
+        ensure_not_paused(&env)?;
         require_registered(&env, &client)?;
         consume_rate_limit(&env, &client)?;
         if topics.is_empty() {
@@ -659,13 +718,16 @@ impl MobileApi {
             env.storage().persistent().set(&key, &remaining);
             extend_persistent_ttl(&env, key);
         }
-        env.events()
-            .publish((soroban_sdk::symbol_short!("SUB_DEL"), client), remaining.clone());
+        env.events().publish(
+            (soroban_sdk::symbol_short!("SUB_DEL"), client),
+            remaining.clone(),
+        );
         Ok(remaining)
     }
 
     pub fn unsubscribe(env: Env, client: Address) -> Result<(), ContractError> {
         client.require_auth();
+        ensure_not_paused(&env)?;
         require_registered(&env, &client)?;
         env.storage()
             .persistent()
@@ -692,6 +754,7 @@ impl MobileApi {
         limit: u32,
     ) -> Result<SyncPage, ContractError> {
         client.require_auth();
+        ensure_not_paused(&env)?;
         require_registered(&env, &client)?;
         consume_rate_limit(&env, &client)?;
         validate_limit(limit)?;
