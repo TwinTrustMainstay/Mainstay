@@ -170,6 +170,96 @@ fn rate_limit_blocks_then_resets_after_window() {
 }
 
 #[test]
+fn rate_limit_refuses_burst_across_window_boundary() {
+    let (env, id, admin) = setup();
+    let client = MobileApiClient::new(&env, &id);
+    client.set_rate_limit(&admin, &3, &60);
+    let app = Address::generate(&env);
+    client.register_client(&app, &CURRENT_API_VERSION);
+
+    // Use the whole budget at the end of window [0, 60).
+    env.ledger().with_mut(|l| l.timestamp = 50);
+    for _ in 0..3 {
+        client.sync(&app, &0, &1);
+    }
+
+    // The fixed window used to reset at t=60, allowing another full budget.
+    // The previous window still weighs on the estimate, so the burst is refused.
+    env.ledger().with_mut(|l| l.timestamp = 60);
+    assert_eq!(
+        client.try_sync(&app, &0, &1),
+        Err(Ok(ContractError::RateLimitExceeded))
+    );
+
+    // Halfway into the next window half of the earlier burst still counts
+    // (3 * 30 / 60 = 1 after rounding down), so two of the three budgeted calls fit.
+    env.ledger().with_mut(|l| l.timestamp = 90);
+    assert!(client.try_sync(&app, &0, &1).is_ok());
+    assert!(client.try_sync(&app, &0, &1).is_ok());
+    assert_eq!(
+        client.try_sync(&app, &0, &1),
+        Err(Ok(ContractError::RateLimitExceeded))
+    );
+}
+
+#[test]
+fn invalid_limit_does_not_consume_rate_limit() {
+    let (env, id, admin) = setup();
+    let client = MobileApiClient::new(&env, &id);
+    client.set_rate_limit(&admin, &3, &60);
+    let app = Address::generate(&env);
+    client.register_client(&app, &CURRENT_API_VERSION);
+
+    // Malformed requests are rejected before they are charged to the window.
+    for _ in 0..10 {
+        assert_eq!(
+            client.try_sync(&app, &0, &0),
+            Err(Ok(ContractError::InvalidLimit))
+        );
+    }
+
+    // The full budget of three is still available...
+    for _ in 0..3 {
+        assert!(client.try_sync(&app, &0, &1).is_ok());
+    }
+    // ...and the fourth valid request is the first one refused.
+    assert_eq!(
+        client.try_sync(&app, &0, &1),
+        Err(Ok(ContractError::RateLimitExceeded))
+    );
+}
+
+#[test]
+fn calls_without_subscription_or_with_bad_topics_do_not_consume_rate_limit() {
+    let (env, id, admin) = setup();
+    let client = MobileApiClient::new(&env, &id);
+    client.set_rate_limit(&admin, &3, &60);
+    let app = Address::generate(&env);
+    client.register_client(&app, &CURRENT_API_VERSION);
+
+    let empty: soroban_sdk::Vec<Symbol> = soroban_sdk::Vec::new(&env);
+    for _ in 0..5 {
+        assert_eq!(
+            client.try_pull_notifications(&app, &0, &10),
+            Err(Ok(ContractError::NoSubscription))
+        );
+        assert_eq!(
+            client.try_subscribe(&app, &empty),
+            Err(Ok(ContractError::InvalidTopics))
+        );
+    }
+
+    // Only the successful subscribe is charged: two budget units remain for pulls.
+    client.subscribe(&app, &vec![&env, Symbol::new(&env, "lien")]);
+    assert!(client.try_pull_notifications(&app, &0, &10).is_ok());
+    assert!(client.try_pull_notifications(&app, &0, &10).is_ok());
+    assert_eq!(
+        client.try_pull_notifications(&app, &0, &10),
+        Err(Ok(ContractError::RateLimitExceeded))
+    );
+}
+
+#[test]
 fn rate_limit_is_tracked_per_client() {
     let (env, id, admin) = setup();
     let client = MobileApiClient::new(&env, &id);
