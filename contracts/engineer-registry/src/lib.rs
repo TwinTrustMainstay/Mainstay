@@ -2278,7 +2278,11 @@ impl EngineerRegistry {
         env.storage()
             .persistent()
             .set(&(CE_REQUIREMENT_KEY, specialization.clone()), &(hours, frequency_secs));
-        extend_persistent_ttl(&env, &(CE_REQUIREMENT_KEY, specialization));
+        extend_persistent_ttl(&env, &(CE_REQUIREMENT_KEY, specialization.clone()));
+        env.events().publish(
+            (symbol_short!("CE_RQSET"), specialization),
+            (hours, frequency_secs),
+        );
     }
 
     pub fn register_ce_completion(
@@ -2300,15 +2304,22 @@ impl EngineerRegistry {
         {
             panic_with_error!(&env, ContractError::EngineerNotFound);
         }
-        let key = (CE_KEY, engineer);
+        let key = (CE_KEY, engineer.clone());
         let mut records: Vec<ContinuingEducation> = env
             .storage()
             .persistent()
             .get(&key)
             .unwrap_or(Vec::new(&env));
+        let event_data = (
+            completion.hours,
+            completion.completed_at,
+            completion.topic.clone(),
+        );
         records.push_back(completion);
         env.storage().persistent().set(&key, &records);
         extend_persistent_ttl(&env, &key);
+        env.events()
+            .publish((symbol_short!("CE_REG"), engineer), event_data);
     }
 
     pub fn verify_engineer_ce_compliance(env: Env, engineer: Address) -> bool {
