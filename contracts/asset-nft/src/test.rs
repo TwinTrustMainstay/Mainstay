@@ -1,11 +1,12 @@
 #![cfg(test)]
 
-use crate::{AssetNft, AssetNftClient, Trade, TradeKind, MAX_HISTORY};
+use crate::{AssetNft, AssetNftClient, Trade, TradeKind, MAX_HISTORY, MAX_URI_LEN};
 use soroban_sdk::{
-    contract, contractimpl, symbol_short, testutils::Address as _, testutils::Events, IntoVal,
-    TryFromVal, TryIntoVal, Symbol,
+    contract, contractimpl, symbol_short,
+    testutils::Address as _,
+    testutils::Events,
     token::{Client as TokenClient, StellarAssetClient},
-    Address, Env, String,
+    Address, Env, IntoVal, String, Symbol, TryFromVal, TryIntoVal,
 };
 
 /// Test double for the asset registry lien query. Lien flags are keyed by asset id.
@@ -528,4 +529,63 @@ fn non_admin_cannot_set_royalty() {
     let ctx = setup(&env);
     let intruder = Address::generate(&env);
     ctx.client.set_royalty_bps(&intruder, &500);
+}
+
+#[test]
+fn sync_metadata_accepts_score_at_cap() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
+
+    ctx.client
+        .sync_metadata(&ctx.admin, &token_id, &uri(&env), &100, &0);
+    assert_eq!(ctx.client.get_token(&token_id).collateral_score, 100);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #15)")]
+fn sync_metadata_rejects_score_above_cap() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
+    ctx.client
+        .sync_metadata(&ctx.admin, &token_id, &uri(&env), &101, &0);
+}
+
+#[test]
+fn sync_metadata_accepts_uri_at_limit() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
+
+    let max_uri = String::from_bytes(&env, &[b'a'; MAX_URI_LEN as usize]);
+    ctx.client
+        .sync_metadata(&ctx.admin, &token_id, &max_uri, &50, &1);
+    assert_eq!(ctx.client.get_token(&token_id).uri, max_uri);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #16)")]
+fn sync_metadata_rejects_uri_over_limit() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
+
+    let long_uri = String::from_bytes(&env, &[b'a'; MAX_URI_LEN as usize + 1]);
+    ctx.client
+        .sync_metadata(&ctx.admin, &token_id, &long_uri, &50, &1);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #16)")]
+fn mint_rejects_uri_over_limit() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let long_uri = String::from_bytes(&env, &[b'a'; MAX_URI_LEN as usize + 1]);
+    ctx.client.mint(&ctx.admin, &7, &alice, &long_uri);
 }

@@ -12,7 +12,7 @@ mod test;
 
 use shared::{extend_persistent_ttl, require_admin};
 use soroban_sdk::{
-    contract, contracterror, contractclient, contractimpl, contracttype, panic_with_error,
+    contract, contractclient, contracterror, contractimpl, contracttype, panic_with_error,
     symbol_short, token, Address, Env, String, Vec,
 };
 
@@ -20,6 +20,13 @@ use soroban_sdk::{
 /// Each dropped entry is announced with an `nft_trunc` event carrying `(token_id, trade)`,
 /// so provenance beyond this limit is still recoverable from the event log (issue #1971).
 pub const MAX_HISTORY: u32 = 100;
+
+/// Highest collateral score an NFT may carry. Matches the lifecycle contract's cap, the source
+/// of truth for scores, so the NFT can never show a score the lifecycle cannot produce (#2136).
+pub const MAX_COLLATERAL_SCORE: u32 = 100;
+
+/// Longest metadata URI accepted by `mint` and `sync_metadata`, in bytes (#2136).
+pub const MAX_URI_LEN: u32 = 256;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -53,6 +60,10 @@ pub enum ContractError {
     Paused = 13,
     /// The NFT's asset is pledged as collateral under a lien in the asset registry (issue #1972).
     AssetLocked = 14,
+    /// The collateral score is above `MAX_COLLATERAL_SCORE` (issue #2136).
+    InvalidScore = 15,
+    /// The metadata URI is longer than `MAX_URI_LEN` bytes (issue #2136).
+    InvalidUri = 16,
 }
 
 /// The slice of the asset registry this contract depends on.
@@ -163,6 +174,17 @@ fn ensure_asset_unlocked(env: &Env, asset_id: u64) {
     }
 }
 
+/// Rejects metadata that the source of truth cannot produce: an out-of-range score or an
+/// unbounded URI (issue #2136).
+fn validate_metadata(env: &Env, uri: &String, collateral_score: u32) {
+    if collateral_score > MAX_COLLATERAL_SCORE {
+        panic_with_error!(env, ContractError::InvalidScore);
+    }
+    if uri.len() > MAX_URI_LEN {
+        panic_with_error!(env, ContractError::InvalidUri);
+    }
+}
+
 fn load_token(env: &Env, id: u64) -> AssetToken {
     env.storage()
         .persistent()
@@ -259,6 +281,7 @@ impl AssetNft {
     pub fn mint(env: Env, admin: Address, asset_id: u64, owner: Address, uri: String) -> u64 {
         ensure_not_paused(&env);
         require_stored_admin(&env, &admin);
+        validate_metadata(&env, &uri, 0);
         if env
             .storage()
             .persistent()
@@ -348,6 +371,7 @@ impl AssetNft {
     ) {
         ensure_not_paused(&env);
         require_stored_admin(&env, &admin);
+        validate_metadata(&env, &uri, collateral_score);
         let mut token = load_token(&env, token_id);
         token.uri = uri;
         token.collateral_score = collateral_score;
