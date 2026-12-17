@@ -48,7 +48,7 @@ its own invocation, so these controls run in the submitting client.
 | Control | Type | Behaviour |
 |---------|------|-----------|
 | Retry with backoff | `RetryPolicy`, `retry`, `Jitter` | Exponential ceiling capped at `max_delay_ms`, with equal jitter (delay in `ceiling/2..=ceiling`) so clients that fail together do not retry together; retries only errors the caller marks retryable |
-| Circuit breaker | `CircuitBreaker` | Opens after N consecutive failures, admits one probe after the cooldown |
+| Circuit breaker | `CircuitBreaker` | Opens after N consecutive failures, admits one probe after the cooldown; a probe with no result within the cooldown is replaced by a new one |
 | Rate limit | `TokenBucket` | Burst up to `capacity`, sustained `refill_per_second` |
 | Tracing | `SpanRecord`, `TraceContext` | One span per attempt, nested calls join the caller's trace |
 

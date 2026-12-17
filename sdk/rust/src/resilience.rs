@@ -159,7 +159,10 @@ pub enum CircuitState {
 /// After `failure_threshold` consecutive failures the breaker opens. It stays
 /// open for `cooldown_ms`, then admits one probe call. A successful probe
 /// closes the breaker, and a failed probe opens it again.
-
+///
+/// A probe that never reports would otherwise hold the breaker half-open
+/// forever. If no result arrives within `cooldown_ms` of the probe starting,
+/// the next call is admitted as a new probe.
 #[derive(Clone, Debug)]
 pub struct CircuitBreaker {
     failure_threshold: u32,
@@ -168,6 +171,7 @@ pub struct CircuitBreaker {
     state: CircuitState,
     opened_at_ms: u64,
     probe_in_flight: bool,
+    probe_started_ms: u64,
 }
 
 impl CircuitBreaker {
@@ -183,6 +187,7 @@ impl CircuitBreaker {
             state: CircuitState::Closed,
             opened_at_ms: 0,
             probe_in_flight: false,
+            probe_started_ms: 0,
         })
     }
 
@@ -195,28 +200,36 @@ impl CircuitBreaker {
     ///
     /// Calling this moves an open breaker to half-open once the cooldown has
     /// elapsed, and that call is the probe. While a probe is in flight, other
-    /// calls are rejected.
+    /// calls are rejected. A probe in flight for `cooldown_ms` or longer is
+    /// treated as lost, and the next call becomes a new probe.
     pub fn allow(&mut self, now_ms: u64) -> bool {
         match self.state {
             CircuitState::Closed => true,
             CircuitState::Open => {
                 if now_ms.saturating_sub(self.opened_at_ms) >= self.cooldown_ms {
                     self.state = CircuitState::HalfOpen;
-                    self.probe_in_flight = true;
+                    self.start_probe(now_ms);
                     true
                 } else {
                     false
                 }
             }
             CircuitState::HalfOpen => {
-                if self.probe_in_flight {
+                let probe_timed_out =
+                    now_ms.saturating_sub(self.probe_started_ms) >= self.cooldown_ms;
+                if self.probe_in_flight && !probe_timed_out {
                     false
                 } else {
-                    self.probe_in_flight = true;
+                    self.start_probe(now_ms);
                     true
                 }
             }
         }
+    }
+
+    fn start_probe(&mut self, now_ms: u64) {
+        self.probe_in_flight = true;
+        self.probe_started_ms = now_ms;
     }
 
     /// Records a successful call and closes the breaker.
@@ -739,6 +752,31 @@ mod tests {
         assert_eq!(b.state(), CircuitState::Open);
         assert!(!b.allow(999));
         assert!(b.allow(1_000));
+    }
+
+    #[test]
+    fn unreported_probe_times_out_and_another_probe_is_admitted() {
+        let mut b = CircuitBreaker::new(1, 500).unwrap();
+        b.record_failure(0);
+        assert!(b.allow(500), "first probe starts at cooldown end");
+        assert!(!b.allow(999), "probe is still within its timeout");
+        assert!(b.allow(1_000), "probe that never reported must time out");
+        assert_eq!(b.state(), CircuitState::HalfOpen);
+        assert!(!b.allow(1_001), "the replacement probe is now in flight");
+        b.record_success();
+        assert_eq!(b.state(), CircuitState::Closed);
+        assert!(b.allow(1_002));
+    }
+
+    #[test]
+    fn breaker_stays_half_open_while_probe_is_in_flight_before_timeout() {
+        let mut b = CircuitBreaker::new(1, 500).unwrap();
+        b.record_failure(0);
+        assert!(b.allow(500));
+        for now in [500, 600, 900, 999] {
+            assert!(!b.allow(now), "no second probe at {now}");
+        }
+        assert_eq!(b.state(), CircuitState::HalfOpen);
     }
 
     #[test]
