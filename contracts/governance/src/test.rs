@@ -116,6 +116,55 @@ fn transfer_emits_from_to_amount_event() {
 }
 
 #[test]
+fn mint_is_capped_per_epoch_and_resets_next_epoch() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    // The first mint of an empty registry gets the floor allowance.
+    let a = Address::generate(&env);
+    ctx.client.mint_shares(&ctx.admin, &a, &MINT_EPOCH_MIN_CAP);
+    assert_eq!(
+        ctx.client.try_mint_shares(&ctx.admin, &a, &1),
+        Err(Ok(contract_err(ContractError::MintCapExceeded)))
+    );
+    assert_eq!(ctx.client.get_total_shares(), MINT_EPOCH_MIN_CAP);
+
+    // A new epoch starts a fresh allowance, sized from the supply at its start.
+    at(&env, T0 + MINT_EPOCH_SECS);
+    let expected_cap = mint_cap_for_supply(MINT_EPOCH_MIN_CAP);
+    ctx.client.mint_shares(&ctx.admin, &a, &expected_cap);
+    assert_eq!(
+        ctx.client.try_mint_shares(&ctx.admin, &a, &1),
+        Err(Ok(contract_err(ContractError::MintCapExceeded)))
+    );
+}
+
+#[test]
+fn mint_cap_is_bps_of_supply_above_the_floor() {
+    // Below the point where 10% of supply exceeds the floor, the floor applies.
+    assert_eq!(mint_cap_for_supply(0), MINT_EPOCH_MIN_CAP);
+    assert_eq!(mint_cap_for_supply(10_000), MINT_EPOCH_MIN_CAP);
+    // Above it, the cap is `MINT_EPOCH_CAP_BPS` of the supply.
+    assert_eq!(mint_cap_for_supply(100_000), 10_000);
+    assert_eq!(mint_cap_for_supply(u64::MAX), u64::MAX / 10);
+}
+
+#[test]
+fn mint_event_carries_the_new_total() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let a = holder(&ctx, 100);
+
+    let events = env.events().all();
+    let (_contract, topics, data) = events.last().unwrap();
+    assert_eq!(
+        topics,
+        soroban_sdk::Vec::from_array(&env, [MINT_TOPIC.into_val(&env), a.clone().into_val(&env)])
+    );
+    let payload: (Address, u64, u64) = data.into_val(&env);
+    assert_eq!(payload, (ctx.admin.clone(), 100u64, 100u64));
+}
+
+#[test]
 fn fund_treasury_emits_funder_and_amount_event() {
     let env = Env::default();
     let ctx = setup(&env);

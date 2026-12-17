@@ -41,6 +41,12 @@ pub const MAX_TITLE_LEN: u32 = 128;
 /// Bounds spam in persistent storage (issue #1952).
 pub const MAX_ACTIVE_PROPOSALS_PER_ADDRESS: u32 = 5;
 const BPS: u64 = 10_000;
+/// Length of a share-minting epoch, in seconds (one day).
+pub const MINT_EPOCH_SECS: u64 = 86_400;
+/// Share minting per epoch is capped at this many bps of the supply at the start of the epoch.
+pub const MINT_EPOCH_CAP_BPS: u64 = 1_000;
+/// Floor on the per-epoch mint cap, so an empty registry can still be bootstrapped.
+pub const MINT_EPOCH_MIN_CAP: u64 = 1_000;
 
 /// Schema of governable platform parameters: `(name, min, max)`, inclusive bounds.
 /// Only these names can be set by a parameter proposal. All values are `u64`.
@@ -113,6 +119,8 @@ pub enum ContractError {
     ExecutionDelayActive = 21,
     /// Proposer already has `MAX_ACTIVE_PROPOSALS_PER_ADDRESS` open proposals.
     ProposalLimitReached = 18,
+    /// Minting would exceed the share-minting cap for the current epoch.
+    MintCapExceeded = 22,
 }
 
 /// Rejects governance settings that are out of range. Shared by `initialize`,
@@ -225,6 +233,8 @@ enum DataKey {
     /// change in that ledger. Used for proposer eligibility (issue #2113).
     LedgerStartBalance(Address),
     Treasury,
+    /// `(epoch, minted_in_epoch, cap)` for admin share minting (issue #2114).
+    MintEpoch,
     NextProposalId,
     Proposal(u64),
     /// Ids of the holder's proposals that have not yet been finalized.
@@ -265,6 +275,12 @@ fn balance_of(env: &Env, holder: &Address) -> u64 {
         .persistent()
         .get(&DataKey::Shares(holder.clone()))
         .unwrap_or(0)
+}
+
+/// Mint allowance for an epoch that starts with `supply` shares in circulation.
+fn mint_cap_for_supply(supply: u64) -> u64 {
+    let proportional = (supply as u128 * MINT_EPOCH_CAP_BPS as u128 / BPS as u128) as u64;
+    proportional.max(MINT_EPOCH_MIN_CAP)
 }
 
 /// Advances the share-change sequence and returns the new value.
@@ -493,19 +509,45 @@ impl Governance {
 
     /// Admin-only: issue voting shares to a holder (bootstrapping or grants).
     ///
+    /// Minting is capped per epoch of [`MINT_EPOCH_SECS`]. The cap is
+    /// [`MINT_EPOCH_CAP_BPS`] of the supply when the epoch's first mint happens,
+    /// and at least [`MINT_EPOCH_MIN_CAP`]. The `GOV_MINT` event carries
+    /// `(admin, amount, new_total)`.
+    ///
     /// # Panics
     /// - [`ContractError::UnauthorizedAdmin`] if `admin` is not the stored admin
     /// - [`ContractError::InvalidAmount`] if `amount` is zero
+    /// - [`ContractError::MintCapExceeded`] if the epoch's remaining mint allowance is below `amount`
     pub fn mint_shares(env: Env, admin: Address, holder: Address, amount: u64) {
         require_admin_auth(&env, &admin);
         if amount == 0 {
             panic_with_error!(&env, ContractError::InvalidAmount);
         }
-        set_balance(&env, &holder, balance_of(&env, &holder) + amount);
+        let supply = total_shares(&env);
+        let epoch = env.ledger().timestamp() / MINT_EPOCH_SECS;
+        let (minted_so_far, cap) = match env
+            .storage()
+            .instance()
+            .get::<_, (u64, u64, u64)>(&DataKey::MintEpoch)
+        {
+            Some((stored_epoch, minted, cap)) if stored_epoch == epoch => (minted, cap),
+            _ => (0, mint_cap_for_supply(supply)),
+        };
+        let minted = minted_so_far
+            .checked_add(amount)
+            .filter(|total| *total <= cap)
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::MintCapExceeded));
         env.storage()
             .instance()
-            .set(&DataKey::TotalShares, &(total_shares(&env) + amount));
-        env.events().publish((MINT_TOPIC, holder), (admin, amount));
+            .set(&DataKey::MintEpoch, &(epoch, minted, cap));
+
+        set_balance(&env, &holder, balance_of(&env, &holder) + amount);
+        let new_total = supply + amount;
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalShares, &new_total);
+        env.events()
+            .publish((MINT_TOPIC, holder), (admin, amount, new_total));
     }
 
     /// Transfer voting shares. Shares locked by an active vote cannot be transferred.

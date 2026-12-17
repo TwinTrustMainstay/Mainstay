@@ -395,6 +395,11 @@ The `governance` contract implements voting shares, proposals, quorum-based voti
 | 15 | `AlreadyExecuted` | The proposal has already been executed. |
 | 16 | `InsufficientBudget` | The treasury balance does not cover the funding grant at execution time. |
 | 17 | `TooManyVotes` | The proposal has reached the cap of 500 votes. |
+| 18 | `ProposalLimitReached` | The proposer already has `MAX_ACTIVE_PROPOSALS_PER_ADDRESS` (5) proposals whose voting period has not ended. Proposals whose period has ended are finalized by the proposer's next `create_proposal` and no longer count. |
+| 19 | `UnknownParameter` | The parameter name is not in the governable schema (`FEE_BPS`, `SLASH_BPS`, `HEARTBEAT`). |
+| 20 | `ParameterOutOfRange` | The parameter value is outside the inclusive bounds defined in the schema. |
+| 21 | `ExecutionDelayActive` | `execution_delay_secs` has not elapsed since the proposal was finalized. |
+| 22 | `MintCapExceeded` | `mint_shares` would push the current one-day epoch past its cap. The cap is 10% of supply at the epoch's first mint, with a floor of 1,000 shares. |
 
 
 | `InsufficientShares` | Ask an admin to mint shares, or acquire them with `transfer_shares`. Proposals need at least `min_proposal_shares`. |

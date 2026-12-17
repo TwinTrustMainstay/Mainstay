@@ -8,7 +8,7 @@ parameter store. The source of truth is `contracts/governance/src/lib.rs`.
 
 | Term | Meaning |
 | --- | --- |
-| Voting shares | Units held by holders. Minted by the admin with `mint_shares`. Transferable with `transfer_shares`. |
+| Voting shares | Units held by holders. Minted by the admin with `mint_shares`, which is capped per one-day epoch at 10% of the supply at the epoch's first mint (floor 1,000 shares). The `GOV_MINT` event carries `(admin, amount, new_total)`. Transferable with `transfer_shares`. |
 | Voting weight | A voter's share balance at the moment they vote. |
 | Total supply snapshot | Total shares outstanding when the proposal was created. Quorum is measured against this value. |
 | Treasury | A budget ledger (not a token balance). Funded by the admin with `fund_treasury`. Funding grants debit it. |
