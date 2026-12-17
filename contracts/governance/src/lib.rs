@@ -121,6 +121,8 @@ pub enum ContractError {
     ProposalLimitReached = 18,
     /// Minting would exceed the share-minting cap for the current epoch.
     MintCapExceeded = 22,
+    /// The execution window after the delay has closed. The proposal can no longer be executed.
+    ProposalExpired = 23,
 }
 
 /// Rejects governance settings that are out of range. Shared by `initialize`,
@@ -131,6 +133,7 @@ fn validate_config(env: &Env, config: &GovernanceConfig) {
         || config.quorum_bps as u64 > BPS
         || config.approval_threshold_bps == 0
         || config.approval_threshold_bps as u64 > BPS
+        || config.execution_window_secs == 0
     {
         panic_with_error!(env, ContractError::InvalidConfig);
     }
@@ -150,6 +153,10 @@ pub struct GovernanceConfig {
     /// Seconds between a proposal being finalized as `Passed` and when it may be
     /// executed. `0` disables the delay. Gives holders a window to react.
     pub execution_delay_secs: u64,
+    /// Seconds, counted from the end of the execution delay, during which a passed
+    /// proposal can still be executed. After that it expires and fails with
+    /// `ProposalExpired`. Must be non-zero (1..).
+    pub execution_window_secs: u64,
 }
 
 #[contracttype]
@@ -778,6 +785,7 @@ impl Governance {
     /// - [`ContractError::AlreadyExecuted`] if already executed
     /// - [`ContractError::ProposalNotPassed`] if the proposal has not passed
     /// - [`ContractError::ExecutionDelayActive`] if `execution_delay_secs` has not elapsed since finalization
+    /// - [`ContractError::ProposalExpired`] if `execution_window_secs` has elapsed after the delay
     /// - [`ContractError::InsufficientBudget`] if a funding grant exceeds the treasury balance
     /// - [`ContractError::UnknownParameter`] / [`ContractError::ParameterOutOfRange`] if a
     ///   parameter change fails schema validation (re-checked at execution)
@@ -796,8 +804,13 @@ impl Governance {
         let earliest = proposal
             .finalized_at
             .saturating_add(config.execution_delay_secs);
-        if env.ledger().timestamp() < earliest {
+        let now = env.ledger().timestamp();
+        if now < earliest {
             panic_with_error!(&env, ContractError::ExecutionDelayActive);
+        }
+        let expires_at = earliest.saturating_add(config.execution_window_secs);
+        if now >= expires_at {
+            panic_with_error!(&env, ContractError::ProposalExpired);
         }
         match proposal.kind.clone() {
             ProposalKind::Config(new_config) => {

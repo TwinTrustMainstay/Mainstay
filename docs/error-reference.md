@@ -400,6 +400,7 @@ The `governance` contract implements voting shares, proposals, quorum-based voti
 | 20 | `ParameterOutOfRange` | The parameter value is outside the inclusive bounds defined in the schema. |
 | 21 | `ExecutionDelayActive` | `execution_delay_secs` has not elapsed since the proposal was finalized. |
 | 22 | `MintCapExceeded` | `mint_shares` would push the current one-day epoch past its cap. The cap is 10% of supply at the epoch's first mint, with a floor of 1,000 shares. |
+| 23 | `ProposalExpired` | The passed proposal was not executed within `execution_window_secs` after its execution delay ended. The proposal stays `Passed` and can no longer be executed. Create a new proposal to apply the change. |
 
 
 | `InsufficientShares` | Ask an admin to mint shares, or acquire them with `transfer_shares`. Proposals need at least `min_proposal_shares`. |

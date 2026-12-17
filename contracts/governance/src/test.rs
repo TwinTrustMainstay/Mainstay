@@ -6,6 +6,7 @@ use soroban_sdk::{
 
 const T0: u64 = 10_000;
 const PERIOD: u64 = 1_000;
+const EXECUTION_WINDOW: u64 = 1_000;
 
 fn config() -> GovernanceConfig {
     GovernanceConfig {
@@ -14,6 +15,7 @@ fn config() -> GovernanceConfig {
         approval_threshold_bps: 5_000,
         min_proposal_shares: 10,
         execution_delay_secs: 0,
+        execution_window_secs: EXECUTION_WINDOW,
     }
 }
 
@@ -752,6 +754,96 @@ fn execution_waits_for_delay_after_finalization() {
 }
 
 #[test]
+fn passed_proposal_expires_after_execution_window() {
+    const DELAY: u64 = 500;
+    const WINDOW: u64 = 300;
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|li| li.timestamp = T0);
+    let admin = Address::generate(&env);
+    let id_contract = env.register(Governance, ());
+    let client = GovernanceClient::new(&env, &id_contract);
+    let mut cfg = config();
+    cfg.execution_delay_secs = DELAY;
+    cfg.execution_window_secs = WINDOW;
+    client.initialize(&admin, &cfg);
+    let ctx = Ctx {
+        env: &env,
+        client,
+        admin,
+    };
+
+    let a = holder(&ctx, 100);
+    let id = ctx
+        .client
+        .create_proposal(&a, &title(&env), &param_kind(25));
+    ctx.client.vote(&a, &id, &true);
+    at(&env, T0 + PERIOD);
+    assert_eq!(ctx.client.finalize_proposal(&id), ProposalStatus::Passed);
+    let expires_at = T0 + PERIOD + DELAY + WINDOW;
+
+    // The last second of the window still allows execution.
+    at(&env, expires_at - 1);
+    ctx.client.execute_proposal(&id);
+    assert_eq!(
+        ctx.client.get_parameter(&symbol_short!("FEE_BPS")),
+        Some(25)
+    );
+    assert_eq!(
+        ctx.client.get_proposal(&id).status,
+        ProposalStatus::Executed
+    );
+}
+
+#[test]
+fn execution_after_window_fails_with_proposal_expired() {
+    const DELAY: u64 = 500;
+    const WINDOW: u64 = 300;
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|li| li.timestamp = T0);
+    let admin = Address::generate(&env);
+    let id_contract = env.register(Governance, ());
+    let client = GovernanceClient::new(&env, &id_contract);
+    let mut cfg = config();
+    cfg.execution_delay_secs = DELAY;
+    cfg.execution_window_secs = WINDOW;
+    client.initialize(&admin, &cfg);
+    let ctx = Ctx {
+        env: &env,
+        client,
+        admin,
+    };
+
+    let a = holder(&ctx, 100);
+    let id = ctx
+        .client
+        .create_proposal(&a, &title(&env), &param_kind(25));
+    ctx.client.vote(&a, &id, &true);
+    at(&env, T0 + PERIOD);
+    assert_eq!(ctx.client.finalize_proposal(&id), ProposalStatus::Passed);
+
+    // Exactly at the end of the window, the proposal has expired.
+    let expires_at = T0 + PERIOD + DELAY + WINDOW;
+    at(&env, expires_at);
+    assert_eq!(
+        ctx.client.try_execute_proposal(&id),
+        Err(Ok(contract_err(ContractError::ProposalExpired)))
+    );
+    // Later attempts also fail, and the parameter is never applied.
+    at(&env, expires_at + 10_000);
+    assert_eq!(
+        ctx.client.try_execute_proposal(&id),
+        Err(Ok(contract_err(ContractError::ProposalExpired)))
+    );
+    assert_eq!(ctx.client.get_parameter(&symbol_short!("FEE_BPS")), None);
+    assert_eq!(
+        ctx.client.get_proposal(&id).status,
+        ProposalStatus::Passed
+    );
+}
+
+#[test]
 fn config_proposal_updates_governance_settings() {
     let env = Env::default();
     let ctx = setup(&env);
@@ -792,6 +884,14 @@ fn config_proposal_rejects_invalid_settings() {
     assert_eq!(
         ctx.client
             .try_create_proposal(&a, &title(&env), &ProposalKind::Config(over_quorum)),
+        Err(Ok(contract_err(ContractError::InvalidConfig)))
+    );
+
+    let mut zero_window = config();
+    zero_window.execution_window_secs = 0;
+    assert_eq!(
+        ctx.client
+            .try_create_proposal(&a, &title(&env), &ProposalKind::Config(zero_window)),
         Err(Ok(contract_err(ContractError::InvalidConfig)))
     );
 
