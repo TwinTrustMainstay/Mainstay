@@ -9,6 +9,8 @@
 //! Each incident carries action items, which the owner marks complete to track lessons learned.
 
 #[cfg(test)]
+mod property;
+#[cfg(test)]
 mod test;
 
 use shared::{extend_persistent_ttl, require_admin};
@@ -39,7 +41,16 @@ pub enum ContractError {
     EmptyField = 8,
     /// Caller is not the owner of the action item.
     NotActionItemOwner = 9,
+    /// The reporter already has `MAX_OPEN_PER_REPORTER` incidents that are not yet closed.
+    ReporterLimitReached = 10,
 }
+
+/// Maximum number of incidents one reporter may hold that are not yet `Closed`.
+pub const MAX_OPEN_PER_REPORTER: u32 = 10;
+
+/// An incident opened with the same title as one opened less than this many seconds
+/// earlier is treated as a duplicate: `open_incident` returns the existing id instead.
+pub const DUPLICATE_WINDOW_SECS: u64 = 3600;
 
 /// Incident severity. Lower numbers are more severe.
 #[contracttype]
@@ -76,8 +87,13 @@ pub struct Incident {
     pub status: Status,
     pub reporter: Address,
     pub opened_at: u64,
-    /// Ledger timestamp when the incident reached `Resolved`; `0` while unresolved.
+    /// Ledger timestamp of the most recent transition to `Resolved`; `0` while unresolved.
+    /// A reopen clears it, and the next resolution sets it again.
     pub resolved_at: u64,
+    /// Ledger timestamp of the first transition to `Resolved`; `0` until then. A reopen
+    /// never changes it. MTTR metrics use this value, so reopened incidents are not
+    /// measured as if they were resolved only at their final resolution.
+    pub first_resolved_at: u64,
     /// Root cause from the postmortem; empty until recorded.
     pub root_cause: String,
     /// Number of times a resolved incident has been reopened.
@@ -100,6 +116,10 @@ pub enum DataKey {
     NextId,
     Incident(u64),
     ActionItems(u64),
+    /// Number of a reporter's incidents that are not yet `Closed`.
+    OpenCount(Address),
+    /// Most recent `(id, opened_at)` for an incident title, used for duplicate detection.
+    TitleIndex(String),
 }
 
 #[contract]
@@ -131,6 +151,19 @@ fn save_action_items(env: &Env, id: u64, items: &Vec<ActionItem>) {
     extend_persistent_ttl(env, key);
 }
 
+fn open_count(env: &Env, reporter: &Address) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::OpenCount(reporter.clone()))
+        .unwrap_or(0)
+}
+
+fn set_open_count(env: &Env, reporter: &Address, count: u32) {
+    let key = DataKey::OpenCount(reporter.clone());
+    env.storage().persistent().set(&key, &count);
+    extend_persistent_ttl(env, key);
+}
+
 fn require_stored_admin(env: &Env, admin: &Address) {
     let stored: Address = env
         .storage()
@@ -153,27 +186,54 @@ impl IncidentManagement {
         env.storage().instance().set(&DataKey::NextId, &1u64);
     }
 
-    /// Opens a new incident. Any signed reporter may open one. Returns the incident id.
+    /// Opens a new incident and returns its id.
+    ///
+    /// Any signed reporter may open one, subject to two guards:
+    /// - **Duplicate window:** if an incident with the same title was opened within
+    ///   `DUPLICATE_WINDOW_SECS`, its existing id is returned and nothing is created. The
+    ///   severity argument is ignored in that case, and the reporter's limit is not charged.
+    /// - **Reporter limit:** a reporter may hold at most `MAX_OPEN_PER_REPORTER` incidents
+    ///   that are not yet `Closed`. Closing an incident frees its slot.
     pub fn open_incident(env: Env, reporter: Address, title: String, severity: Severity) -> u64 {
         reporter.require_auth();
         if title.is_empty() {
             panic_with_error!(&env, ContractError::EmptyField);
         }
 
+        let now = env.ledger().timestamp();
+        let title_key = DataKey::TitleIndex(title.clone());
+        if let Some((existing, seen_at)) =
+            env.storage().persistent().get::<_, (u64, u64)>(&title_key)
+        {
+            if now.saturating_sub(seen_at) <= DUPLICATE_WINDOW_SECS {
+                return existing;
+            }
+        }
+
+        let held = open_count(&env, &reporter);
+        if held >= MAX_OPEN_PER_REPORTER {
+            panic_with_error!(&env, ContractError::ReporterLimitReached);
+        }
+
         let id: u64 = env.storage().instance().get(&DataKey::NextId).unwrap_or(1);
         let incident = Incident {
             id,
-            title,
+            title: title.clone(),
             severity,
             status: Status::Open,
-            reporter,
-            opened_at: env.ledger().timestamp(),
+            reporter: reporter.clone(),
+            opened_at: now,
             resolved_at: 0,
+            first_resolved_at: 0,
             root_cause: String::from_str(&env, ""),
             reopen_count: 0,
         };
         save_incident(&env, &incident);
         env.storage().instance().set(&DataKey::NextId, &(id + 1));
+
+        env.storage().persistent().set(&title_key, &(id, now));
+        extend_persistent_ttl(&env, title_key);
+        set_open_count(&env, &reporter, held + 1);
 
         env.events()
             .publish((symbol_short!("inc_open"),), (id, severity));
@@ -205,13 +265,45 @@ impl IncidentManagement {
         }
 
         if status == Status::Resolved {
-            incident.resolved_at = env.ledger().timestamp();
+            let now = env.ledger().timestamp();
+            incident.resolved_at = now;
+            // An incident can only be resolved for the first time before any reopen, so
+            // `reopen_count == 0` identifies the first resolution without a sentinel value.
+            if incident.reopen_count == 0 {
+                incident.first_resolved_at = now;
+            }
         }
         incident.status = status;
         save_incident(&env, &incident);
+        if status == Status::Closed {
+            let held = open_count(&env, &incident.reporter);
+            set_open_count(&env, &incident.reporter, held.saturating_sub(1));
+        }
 
         env.events()
             .publish((symbol_short!("inc_stat"),), (id, status));
+    }
+
+    /// Corrects the severity of an incident. Admin only. Incidents often start at a low
+    /// severity and are reclassified once their impact is known. The old and new values
+    /// are recorded in the `inc_sev` audit event. The postmortem requirement is checked
+    /// again against the new severity, so a `Closed` incident cannot be reclassified as
+    /// Sev1/Sev2 while it has no root cause.
+    pub fn update_severity(env: Env, admin: Address, id: u64, severity: Severity) {
+        require_stored_admin(&env, &admin);
+        let mut incident = load_incident(&env, id);
+
+        if incident.status == Status::Closed && is_major(severity) && incident.root_cause.is_empty()
+        {
+            panic_with_error!(&env, ContractError::PostmortemRequired);
+        }
+
+        let old = incident.severity;
+        incident.severity = severity;
+        save_incident(&env, &incident);
+
+        env.events()
+            .publish((symbol_short!("inc_sev"),), (id, old, severity));
     }
 
     /// Reopens a `Resolved` incident after a regression. Admin only. A non-empty `reason`
