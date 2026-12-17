@@ -1,9 +1,10 @@
 #![cfg(test)]
 
 use crate::{AssetNft, AssetNftClient, Trade, TradeKind, MAX_HISTORY};
+use crate::DEFAULT_MAX_SYNC_AGE_SECS;
 use soroban_sdk::{
-    contract, contractimpl, symbol_short, testutils::Address as _, testutils::Events, IntoVal,
-    TryFromVal, TryIntoVal, Symbol,
+    contract, contractimpl, symbol_short, testutils::Address as _, testutils::Events,
+    testutils::Ledger, IntoVal, TryFromVal, TryIntoVal, Symbol,
     token::{Client as TokenClient, StellarAssetClient},
     Address, Env, String,
 };
@@ -530,6 +531,107 @@ fn set_royalty_emits_old_and_new_rate() {
     let (_, _, data) = env.events().all().last().unwrap();
     let (old, new): (u32, u32) = TryFromVal::try_from_val(&env, &data).unwrap();
     assert_eq!((old, new), (1_000, 250));
+}
+
+#[test]
+fn fresh_metadata_is_not_stale() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
+
+    assert!(!ctx.client.get_token(&token_id).stale);
+    assert_eq!(ctx.client.get_max_sync_age(), DEFAULT_MAX_SYNC_AGE_SECS);
+}
+
+#[test]
+fn old_metadata_is_flagged_stale() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
+
+    env.ledger()
+        .with_mut(|l| l.timestamp += DEFAULT_MAX_SYNC_AGE_SECS);
+    assert!(!ctx.client.get_token(&token_id).stale);
+
+    env.ledger().with_mut(|l| l.timestamp += 1);
+    assert!(ctx.client.get_token(&token_id).stale);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #15)")]
+fn buy_refuses_stale_metadata() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    ctx.payment_minter.mint(&buyer, &1_000);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
+    ctx.client.list_for_sale(&alice, &token_id, &500);
+
+    env.ledger()
+        .with_mut(|l| l.timestamp += DEFAULT_MAX_SYNC_AGE_SECS + 1);
+    ctx.client.buy(&buyer, &token_id);
+}
+
+#[test]
+fn resync_makes_stale_metadata_buyable() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    ctx.payment_minter.mint(&buyer, &1_000);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
+    ctx.client.list_for_sale(&alice, &token_id, &500);
+
+    env.ledger()
+        .with_mut(|l| l.timestamp += DEFAULT_MAX_SYNC_AGE_SECS + 1);
+    ctx.client
+        .sync_metadata(&ctx.admin, &token_id, &uri(&env), &80, &1);
+    assert!(!ctx.client.get_token(&token_id).stale);
+
+    ctx.client.buy(&buyer, &token_id);
+    assert_eq!(ctx.client.get_asset_owner(&7), Some(buyer));
+}
+
+#[test]
+fn zero_max_sync_age_disables_staleness() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    ctx.payment_minter.mint(&buyer, &1_000);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
+    ctx.client.list_for_sale(&alice, &token_id, &500);
+
+    ctx.client.set_max_sync_age(&ctx.admin, &0);
+    assert_eq!(ctx.client.get_max_sync_age(), 0);
+    env.ledger().with_mut(|l| l.timestamp += 10 * DEFAULT_MAX_SYNC_AGE_SECS);
+    assert!(!ctx.client.get_token(&token_id).stale);
+    ctx.client.buy(&buyer, &token_id);
+    assert_eq!(ctx.client.get_asset_owner(&7), Some(buyer));
+}
+
+#[test]
+fn configured_max_sync_age_is_applied() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
+
+    ctx.client.set_max_sync_age(&ctx.admin, &100);
+    env.ledger().with_mut(|l| l.timestamp += 101);
+    assert!(ctx.client.get_token(&token_id).stale);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn non_admin_cannot_set_max_sync_age() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let intruder = Address::generate(&env);
+    ctx.client.set_max_sync_age(&intruder, &100);
 }
 
 #[test]
