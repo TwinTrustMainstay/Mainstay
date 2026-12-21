@@ -415,6 +415,7 @@ The `governance` contract implements voting shares, proposals, quorum-based voti
 | 14 | `InvalidAuthorityValidity` | The authority's validity end is not in the future. |
 | 15 | `HistoryFull` | The authority history has reached `MAX_HISTORY_ENTRIES` (200). |
 | 16 | `InvalidRevocationTime` | A revocation was set to take effect in the future. |
+| 17 | `AuthorityMismatch` | A renewal was signed by a trusted authority other than the one that created the record. Renew with the record's own authority. |
 
 
 - **`AuthorityExpired`** – the TSA key's window has ended. Renew the authority (`renew_authority`) or use a current key.

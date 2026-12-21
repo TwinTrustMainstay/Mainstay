@@ -46,6 +46,8 @@ def make_handler(responses):
 
             try:
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if not isinstance(request, dict):
+                    raise ValueError("request body must be a JSON object")
                 method = request.get("method")
                 if method not in responses:
                     self._write_json(
