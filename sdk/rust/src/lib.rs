@@ -148,6 +148,7 @@ mod lifecycle_bindings {
     #[allow(dead_code)]
     #[contractclient(name = "LifecycleBindings")]
     pub trait Lifecycle {
+        #[allow(clippy::too_many_arguments)]
         fn submit_maintenance(
             env: Env,
             asset_id: u64,

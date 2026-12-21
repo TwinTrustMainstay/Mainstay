@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Rust SDK resilience (#2164, #2165, #2166, #2167)
+- `ServiceMesh` buffers at most `DEFAULT_SPAN_CAPACITY` spans between `take_spans` calls. Spans beyond that are dropped and counted. `ServiceMesh::status()` reports the buffer fill, the capacity, and the cumulative dropped count. `ServiceMesh::with_span_capacity` sets the capacity (#2164).
+- `ServiceMesh::register` returns a typed `ResilienceError` (`DuplicateService`, `InvalidConfig { reason }`, `UnknownService`) instead of `&'static str`. `ServiceMesh::service_config` looks up a registered service's settings (#2165).
+- `ServiceConfig` has `attempt_timeout_ms` and `deadline_ms`. An attempt over its timeout is `CallError::TimedOut` and is not retried. A retry or backoff that would cross the deadline stops the call with `CallError::DeadlineExceeded`. This is a breaking change for code that builds `ServiceConfig` with a struct literal (#2166).
+- Optional `async` feature: `retry_async` and `ServiceMesh::call_async`. `call_async` cancels attempts that pass their timeout or the deadline, so a hung call cannot block its caller (#2167).
 ### Mobile API (`contracts/mobile-api`)
 - Added a `mobile_sync_fuzz` fuzz target for the sync cursor. It checks that `next_seq` never moves backwards and never exceeds `latest_seq` (closes [#2152](https://github.com/TwinTrustMainstay/Mainstay/issues/2152))
 - Fixed: a `sync` or `pull_notifications` cursor past `latest_seq` now returns `ChangeNotFound` instead of a `next_seq` beyond the head (closes [#2152](https://github.com/TwinTrustMainstay/Mainstay/issues/2152))
