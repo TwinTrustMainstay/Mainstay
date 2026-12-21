@@ -15,9 +15,10 @@
 //!   A client stores its last cursor and calls `sync` to catch up. If it has
 //!   been away longer than the retained log, `full_resync_required` tells it
 //!   to fetch a full snapshot instead.
-//! * **Rate limiting** – every read/subscribe call is counted in a fixed window
-//!   per registered client. Clients must authenticate, so limits cannot be
-//!   bypassed by changing the call arguments.
+//! * **Rate limiting** – every read/subscribe call is counted in a sliding
+//!   window per registered client, so bursts across a window boundary are
+//!   still limited. Clients must authenticate, so limits cannot be bypassed by
+//!   changing the call arguments.
 //! * **API versioning** – clients register the version they speak. The server
 //!   answers with the negotiated version (the lower of the two) and rejects
 //!   versions below `MIN_API_VERSION`.
@@ -71,8 +72,10 @@ pub enum ContractError {
     ChangeNotFound = 10,
     /// `pull_notifications` was called without a subscription.
     NoSubscription = 11,
+    /// The contract is paused by the admin. Writes and change reads are refused.
+    Paused = 12,
     /// The client was suspended or deregistered by the admin and may not use the API.
-    ClientSuspended = 12,
+    ClientSuspended = 13,
 }
 
 impl From<SharedContractError> for ContractError {
@@ -134,14 +137,34 @@ pub struct SyncPage {
     pub full_resync_required: bool,
 }
 
+/// One page of the current-state snapshot. See `get_snapshot_page`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotPage {
+    /// Latest change record for each asset in this page, in index order.
+    pub entries: Vec<ChangeRecord>,
+    /// Pass as `cursor` on the next call. Only meaningful when `done` is false.
+    pub next_cursor: u32,
+    /// Latest sequence number when this page was served. The client takes the
+    /// value from its first page (`cursor == 0`) as the `since_seq` for catch-up.
+    pub latest_seq: u64,
+    /// True when this page reaches the end of the snapshot.
+    pub done: bool,
+}
+
+/// Per-client rate-limit state: the current fixed window and the one before it.
+/// The two counts give a sliding-window estimate (issue #2146).
 #[contracttype]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RateWindow {
     pub window_start: u64,
+    /// Requests counted in the current window.
     pub count: u32,
     /// Config epoch the window was counted under. A window from an older epoch
     /// is stale, so a new `set_rate_limit` takes effect immediately.
     pub epoch: u64,
+    /// Requests counted in the window immediately before `window_start`.
+    pub prev_count: u32,
 }
 
 #[contracttype]
@@ -158,6 +181,16 @@ enum DataKey {
     Window(Address),
     /// Set to `true` while a client is suspended, or after it was deregistered.
     Suspended(Address),
+    /// Latest change record for an asset. Kept after the change log is pruned,
+    /// so a snapshot does not depend on the retained history.
+    AssetState(u64),
+    /// Append-only list of asset ids, one per asset that has ever changed.
+    /// Snapshot paging walks this list, so pages never skip or repeat an asset.
+    AssetIndex(u32),
+    /// Number of entries in the asset index.
+    AssetCount,
+    /// Set by `pause`, cleared by `unpause`.
+    Paused,
 }
 
 fn bump_instance(env: &Env) {
@@ -170,6 +203,27 @@ fn latest_seq(env: &Env) -> u64 {
     env.storage()
         .instance()
         .get(&DataKey::LatestSeq)
+        .unwrap_or(0)
+}
+
+fn is_paused(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get(&DataKey::Paused)
+        .unwrap_or(false)
+}
+
+fn ensure_not_paused(env: &Env) -> Result<(), ContractError> {
+    if is_paused(env) {
+        return Err(ContractError::Paused);
+    }
+    Ok(())
+}
+
+fn asset_count(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&DataKey::AssetCount)
         .unwrap_or(0)
 }
 
@@ -233,29 +287,57 @@ fn require_active(env: &Env, client: &Address) -> Result<ClientInfo, ContractErr
     Ok(info)
 }
 
-/// Counts one request against the client's fixed window. Fails once the
-/// window's budget is spent; the window resets after `window_secs`.
+/// Counts one request against the client's sliding window. Fails once the
+/// estimated request count reaches the budget.
+///
+/// Windows sit on a fixed grid of `window_secs`. The estimate weights the
+/// previous window by how much of it still overlaps the last `window_secs`:
+///
+/// `estimate = prev_count * (window_secs - elapsed) / window_secs + count`
+///
+/// A burst at the end of one window therefore still counts against the start
+/// of the next, so a client cannot get two full budgets across a boundary.
 fn consume_rate_limit(env: &Env, client: &Address) -> Result<(), ContractError> {
     let cfg = rate_limit_config(env);
     let now = env.ledger().timestamp();
+    let current_start = now - now % cfg.window_secs;
     let epoch = rate_epoch(env);
     let key = DataKey::Window(client.clone());
     let mut window: RateWindow = env.storage().persistent().get(&key).unwrap_or(RateWindow {
-        window_start: now,
+        window_start: current_start,
         count: 0,
+        prev_count: 0,
         epoch,
     });
 
-    // Start a fresh window when the old one has expired or was counted under a
-    // previous rate-limit config, so tightening the limit cannot strand a client.
-    if window.epoch != epoch || now.saturating_sub(window.window_start) >= cfg.window_secs {
+    // A window counted under an older config epoch is discarded, so tightening the
+    // limit takes effect immediately and cannot strand a client.
+    if window.epoch != epoch {
         window = RateWindow {
-            window_start: now,
+            window_start: current_start,
             count: 0,
+            prev_count: 0,
             epoch,
         };
     }
-    if window.count >= cfg.max_requests {
+
+    // Roll forward when `now` is in a later window. Only the window directly
+    // before the current one still counts; anything older has no weight.
+    if window.window_start != current_start {
+        window.prev_count = if current_start.saturating_sub(window.window_start) == cfg.window_secs {
+            window.count
+        } else {
+            0
+        };
+        window.count = 0;
+        window.window_start = current_start;
+    }
+
+    let elapsed = now - window.window_start;
+    let previous_weight = u64::from(window.prev_count) * (cfg.window_secs - elapsed)
+        / cfg.window_secs;
+    let estimate = previous_weight + u64::from(window.count);
+    if estimate >= u64::from(cfg.max_requests) {
         return Err(ContractError::RateLimitExceeded);
     }
 
@@ -275,8 +357,13 @@ fn matches_topics(change: &ChangeRecord, topics: &Option<Vec<Symbol>>) -> bool {
 /// Reads a page of changes after `since_seq`.
 ///
 /// `topics` filters the results when present. Scanning stops at `limit`
-/// matches or `MAX_SCAN_PER_CALL` examined sequence numbers, whichever comes
-/// first, and `next_seq` marks how far the scan got.
+/// matches or `max_scan` examined sequence numbers, whichever comes first, and
+/// `next_seq` marks how far the scan got.
+///
+/// A sequence number inside the retained range with no stored record (a gap)
+/// is skipped and reported with a `GAP` event carrying the sequence number.
+/// It counts toward `max_scan` like any other entry, so a gap can never stall
+/// the cursor.
 fn read_page(
     env: &Env,
     since_seq: u64,
@@ -308,13 +395,20 @@ fn read_page(
     let mut seq = since_seq.saturating_add(1);
     let mut scanned = 0u64;
     while seq <= latest && changes.len() < limit && scanned < max_scan {
-        let change: ChangeRecord = env
+        match env
             .storage()
             .persistent()
-            .get(&DataKey::Change(seq))
-            .ok_or(ContractError::ChangeNotFound)?;
-        if matches_topics(&change, &topics) {
-            changes.push_back(change);
+            .get::<_, ChangeRecord>(&DataKey::Change(seq))
+        {
+            Some(change) => {
+                if matches_topics(&change, &topics) {
+                    changes.push_back(change);
+                }
+            }
+            None => {
+                env.events()
+                    .publish((soroban_sdk::symbol_short!("GAP"),), seq);
+            }
         }
         cursor = seq;
         seq += 1;
@@ -380,6 +474,7 @@ impl MobileApi {
         api_version: u32,
     ) -> Result<u32, ContractError> {
         client.require_auth();
+        ensure_not_paused(&env)?;
         // Suspension and deregistration are admin decisions. Re-registering must not undo them.
         if is_suspended(&env, &client) {
             return Err(ContractError::ClientSuspended);
@@ -504,6 +599,34 @@ impl MobileApi {
         Ok(())
     }
 
+    /// Stops writes and change reads. Admin only.
+    ///
+    /// While paused, `register_client`, `publish_change`, `subscribe`,
+    /// `add_topics`, `remove_topics`, `unsubscribe`, `sync`,
+    /// `pull_notifications` and `get_snapshot_page` fail with `Paused`.
+    pub fn pause(env: Env, admin: Address) -> Result<(), ContractError> {
+        require_admin(&env, &admin)?;
+        env.storage().instance().set(&DataKey::Paused, &true);
+        bump_instance(&env);
+        env.events()
+            .publish((soroban_sdk::symbol_short!("PAUSED"),), admin);
+        Ok(())
+    }
+
+    /// Lifts a pause set by `pause`. Admin only.
+    pub fn unpause(env: Env, admin: Address) -> Result<(), ContractError> {
+        require_admin(&env, &admin)?;
+        env.storage().instance().set(&DataKey::Paused, &false);
+        bump_instance(&env);
+        env.events()
+            .publish((soroban_sdk::symbol_short!("UNPAUSED"),), admin);
+        Ok(())
+    }
+
+    pub fn is_paused(env: Env) -> bool {
+        is_paused(&env)
+    }
+
     pub fn get_rate_limit(env: Env) -> RateLimitConfig {
         rate_limit_config(&env)
     }
@@ -520,6 +643,7 @@ impl MobileApi {
         payload_hash: BytesN<32>,
     ) -> Result<u64, ContractError> {
         require_admin(&env, &admin)?;
+        ensure_not_paused(&env)?;
 
         let seq = latest_seq(&env) + 1;
         let change = ChangeRecord {
@@ -533,6 +657,20 @@ impl MobileApi {
         env.storage().persistent().set(&key, &change);
         extend_persistent_ttl(&env, key);
         env.storage().instance().set(&DataKey::LatestSeq, &seq);
+
+        // Keep the current state per asset so snapshots survive pruning.
+        let state_key = DataKey::AssetState(asset_id);
+        if !env.storage().persistent().has(&state_key) {
+            let count = asset_count(&env);
+            let index_key = DataKey::AssetIndex(count);
+            env.storage().persistent().set(&index_key, &asset_id);
+            extend_persistent_ttl(&env, index_key);
+            env.storage()
+                .instance()
+                .set(&DataKey::AssetCount, &(count + 1));
+        }
+        env.storage().persistent().set(&state_key, &change);
+        extend_persistent_ttl(&env, state_key);
 
         // Prune the oldest record once the log is full. Clients whose cursor
         // falls behind the pruned range get `full_resync_required`.
@@ -581,20 +719,24 @@ impl MobileApi {
         limit: u32,
     ) -> Result<SyncPage, ContractError> {
         client.require_auth();
+        ensure_not_paused(&env)?;
         require_active(&env, &client)?;
-        consume_rate_limit(&env, &client)?;
+        // Validate before charging, so a malformed request does not use up quota (issue #2147).
         validate_limit(limit)?;
+        consume_rate_limit(&env, &client)?;
         read_page(&env, since_seq, limit, None, MAX_SCAN_PER_CALL)
     }
 
     /// Subscribes the client to a set of change kinds. Replaces any earlier subscription.
     pub fn subscribe(env: Env, client: Address, topics: Vec<Symbol>) -> Result<(), ContractError> {
         client.require_auth();
+        ensure_not_paused(&env)?;
         require_active(&env, &client)?;
-        consume_rate_limit(&env, &client)?;
+        // Validate before charging, so a malformed request does not use up quota (issue #2147).
         if topics.is_empty() || topics.len() > MAX_SUBSCRIPTION_TOPICS {
             return Err(ContractError::InvalidTopics);
         }
+        consume_rate_limit(&env, &client)?;
         let key = DataKey::Subscription(client.clone());
         env.storage().persistent().set(&key, &topics);
         extend_persistent_ttl(&env, key);
@@ -605,8 +747,137 @@ impl MobileApi {
         Ok(())
     }
 
+    /// Returns one page of the current-state snapshot, for clients that have
+    /// lost their history.
+    ///
+    /// Each entry is the latest change for one asset. Walk the pages by passing
+    /// `next_cursor` back until `done` is true. Entries carry their `seq`, so
+    /// the client keeps whichever record has the higher `seq` when it applies
+    /// them. Then it calls `sync` from the `latest_seq` of the first page to
+    /// catch up. See the resync protocol in `docs/mobile-api.md`.
+    pub fn get_snapshot_page(
+        env: Env,
+        client: Address,
+        cursor: u32,
+        limit: u32,
+    ) -> Result<SnapshotPage, ContractError> {
+        client.require_auth();
+        ensure_not_paused(&env)?;
+        require_active(&env, &client)?;
+        consume_rate_limit(&env, &client)?;
+        validate_limit(limit)?;
+
+        let total = asset_count(&env);
+        let mut entries = Vec::new(&env);
+        let mut idx = cursor;
+        while idx < total && entries.len() < limit {
+            let asset_id: u64 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::AssetIndex(idx))
+                .ok_or(ContractError::ChangeNotFound)?;
+            let state: ChangeRecord = env
+                .storage()
+                .persistent()
+                .get(&DataKey::AssetState(asset_id))
+                .ok_or(ContractError::ChangeNotFound)?;
+            entries.push_back(state);
+            idx += 1;
+        }
+
+        Ok(SnapshotPage {
+            entries,
+            next_cursor: idx,
+            latest_seq: latest_seq(&env),
+            done: idx >= total,
+        })
+    }
+
+    /// Adds topics to the client's subscription and returns the full list.
+    ///
+    /// Only the named topics change, so a stale client cannot drop topics that
+    /// another device added. Topics already subscribed are ignored. Creates the
+    /// subscription if none exists.
+    pub fn add_topics(
+        env: Env,
+        client: Address,
+        topics: Vec<Symbol>,
+    ) -> Result<Vec<Symbol>, ContractError> {
+        client.require_auth();
+        ensure_not_paused(&env)?;
+        require_active(&env, &client)?;
+        consume_rate_limit(&env, &client)?;
+        if topics.is_empty() {
+            return Err(ContractError::InvalidTopics);
+        }
+        let key = DataKey::Subscription(client.clone());
+        let mut current: Vec<Symbol> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(Vec::new(&env));
+        for topic in topics.iter() {
+            if !current.contains(&topic) {
+                current.push_back(topic);
+            }
+        }
+        if current.len() > MAX_SUBSCRIPTION_TOPICS {
+            return Err(ContractError::InvalidTopics);
+        }
+        env.storage().persistent().set(&key, &current);
+        extend_persistent_ttl(&env, key);
+        env.events().publish(
+            (soroban_sdk::symbol_short!("SUB_ADD"), client),
+            current.clone(),
+        );
+        Ok(current)
+    }
+
+    /// Removes topics from the client's subscription and returns what remains.
+    ///
+    /// Only the named topics change. Topics that are not subscribed are ignored.
+    /// Removing the last topic deletes the subscription, as `unsubscribe` does.
+    /// Fails with `NoSubscription` when the client has no subscription.
+    pub fn remove_topics(
+        env: Env,
+        client: Address,
+        topics: Vec<Symbol>,
+    ) -> Result<Vec<Symbol>, ContractError> {
+        client.require_auth();
+        ensure_not_paused(&env)?;
+        require_active(&env, &client)?;
+        consume_rate_limit(&env, &client)?;
+        if topics.is_empty() {
+            return Err(ContractError::InvalidTopics);
+        }
+        let key = DataKey::Subscription(client.clone());
+        let current: Vec<Symbol> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ContractError::NoSubscription)?;
+        let mut remaining = Vec::new(&env);
+        for topic in current.iter() {
+            if !topics.contains(&topic) {
+                remaining.push_back(topic);
+            }
+        }
+        if remaining.is_empty() {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &remaining);
+            extend_persistent_ttl(&env, key);
+        }
+        env.events().publish(
+            (soroban_sdk::symbol_short!("SUB_DEL"), client),
+            remaining.clone(),
+        );
+        Ok(remaining)
+    }
+
     pub fn unsubscribe(env: Env, client: Address) -> Result<(), ContractError> {
         client.require_auth();
+        ensure_not_paused(&env)?;
         require_active(&env, &client)?;
         env.storage()
             .persistent()
@@ -633,14 +904,16 @@ impl MobileApi {
         limit: u32,
     ) -> Result<SyncPage, ContractError> {
         client.require_auth();
+        ensure_not_paused(&env)?;
         require_active(&env, &client)?;
-        consume_rate_limit(&env, &client)?;
+        // Validate and look up the subscription before charging the window (issue #2147).
         validate_limit(limit)?;
         let topics: Vec<Symbol> = env
             .storage()
             .persistent()
-            .get(&DataKey::Subscription(client))
+            .get(&DataKey::Subscription(client.clone()))
             .ok_or(ContractError::NoSubscription)?;
+        consume_rate_limit(&env, &client)?;
         read_page(&env, since_seq, limit, Some(topics), MAX_SCAN_PER_CALL)
     }
 }

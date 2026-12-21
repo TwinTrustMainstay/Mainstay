@@ -303,8 +303,9 @@ Errors returned by the `mobile-api` contract (`contracts/mobile-api`).
 | 8 | `InvalidTopics` | A subscription must have between 1 and `MAX_SUBSCRIPTION_TOPICS` (16) topics. |
 | 9 | `InvalidRateLimitConfig` | Rate-limit settings were outside the allowed bounds. |
 | 10 | `ChangeNotFound` | The sequence number is outside the retained change log, or a `sync` / `pull_notifications` cursor is past `latest_seq`. |
-| 11 | `NoSubscription` | `pull_notifications` was called before `subscribe`. |
-| 12 | `ClientSuspended` | The client was suspended or deregistered by the admin. Its calls, including re-registration, are refused until the admin reinstates it with `suspend_client(admin, client, false)`. |
+| 11 | `NoSubscription` | `pull_notifications` was called before `subscribe`. Also returned by `remove_topics` when the client has no subscription. |
+| 12 | `Paused` | The admin paused the contract. Writes and change reads are refused until `unpause`. Retry later. |
+| 13 | `ClientSuspended` | The client was suspended or deregistered by the admin. Its calls, including re-registration, are refused until the admin reinstates it with `suspend_client(admin, client, false)`. |
 
 ### Resolution guidance
 
@@ -312,6 +313,7 @@ Errors returned by the `mobile-api` contract (`contracts/mobile-api`).
 - **`RateLimitExceeded`** – back off until the window resets (`get_rate_limit` returns the window length). Batch reads where possible.
 - **`ClientSuspended`** – access was revoked on purpose. Do not retry. Contact the operator; only an admin can reinstate the client.
 - **`ChangeNotFound`** – the cursor is outside the retained log. Use `sync` and check `full_resync_required` instead of calling `get_change` directly.
+- **`Paused`** – an incident is in progress. Keep local data, stop retrying in a loop, and resume when the app is told the feed is available.
 
 ## ZkPrivacy
 
@@ -360,7 +362,7 @@ Errors returned by the `timestamping` contract (`contracts/timestamping`).
 | 21 | `AuctionModeMismatch` | The action does not match the auction's mode. Use `place_bid` for open auctions and `commit_bid`/`reveal_bid` for sealed ones. |
 | 22 | `BidLimitReached` | The auction already holds the maximum of 100 bids. |
 
-Status values written by the contract: `Active`, `Passed`, `Rejected`, `NoQuorum`, `Executed` are governance proposal states, and `Valid`, `GracePeriod`, `HardExpired`, `Revoked`, `NotFound`, `Suspended`, `Expired` mirror the engineer registry's credential states. Auction status values are `Open`, `Unawarded`, `Awarded`, `Disputed`, and `Resolved`.
+Status values written by the contract: `Active`, `Passed`, `Rejected`, `NoQuorum`, `Executed`, `Cancelled` are governance proposal states, and `Valid`, `GracePeriod`, `HardExpired`, `Revoked`, `NotFound`, `Suspended`, `Expired` mirror the engineer registry's credential states. Auction status values are `Open`, `Unawarded`, `Awarded`, `Disputed`, and `Resolved`.
 
 ### Resolution guidance
 
@@ -399,6 +401,21 @@ The `governance` contract implements voting shares, proposals, quorum-based voti
 | 15 | `AlreadyExecuted` | The proposal has already been executed. |
 | 16 | `InsufficientBudget` | The treasury balance does not cover the funding grant at execution time. |
 | 17 | `TooManyVotes` | The proposal has reached the cap of 500 votes. |
+| 18 | `ProposalLimitReached` | The proposer already has `MAX_ACTIVE_PROPOSALS_PER_ADDRESS` (5) proposals whose voting period has not ended. Proposals whose period has ended are finalized by the proposer's next `create_proposal` and no longer count. |
+| 19 | `UnknownParameter` | The parameter name is not in the governable schema (`FEE_BPS`, `SLASH_BPS`, `HEARTBEAT`). |
+| 20 | `ParameterOutOfRange` | The parameter value is outside the inclusive bounds defined in the schema. |
+| 21 | `ExecutionDelayActive` | `execution_delay_secs` has not elapsed since the proposal was finalized. |
+| 22 | `MintCapExceeded` | `mint_shares` would push the current one-day epoch past its cap. The cap is 10% of supply at the epoch's first mint, with a floor of 1,000 shares. |
+| 23 | `ProposalExpired` | The passed proposal was not executed within `execution_window_secs` after its execution delay ended. The proposal stays `Passed` and can no longer be executed. Create a new proposal to apply the change. |
+| 24 | `VoteWeightTooLow` | The voter's weight is below 0.01% (`MIN_VOTE_WEIGHT_BPS` = 1 bps) of total shares at proposal creation. Such votes cannot take one of the 500 vote slots. |
+| 25 | `TokenNotConfigured` | A treasury operation ran before the admin called `set_token`. |
+| 26 | `TreasuryNotEmpty` | `set_token` was called while the treasury still holds funds. The token can only change when the treasury is empty. |
+| 27 | `GuardiansNotConfigured` | `cancel_passed_proposal` was called before the admin set a guardian set with `set_guardians`. |
+| 28 | `InvalidGuardianSet` | The guardian set is empty or has more than 10 members, contains duplicates, or the threshold is zero or above the number of guardians. |
+| 29 | `NotGuardian` | A cancellation signer is not in the guardian set, or appears more than once in the signer list. |
+| 30 | `GuardianThresholdNotMet` | Fewer distinct guardians signed the cancellation than the configured threshold. |
+| 31 | `ReasonRequired` | The cancellation reason is empty or longer than 256 bytes. |
+| 32 | `ProposalCancelled` | The proposal was cancelled by the guardians. It cannot be cancelled again or executed. |
 
 
 | `InsufficientShares` | Ask an admin to mint shares, or acquire them with `transfer_shares`. Proposals need at least `min_proposal_shares`. |
@@ -408,23 +425,37 @@ The `governance` contract implements voting shares, proposals, quorum-based voti
 
 | 4 | `AuthorityNotFound` | No timestamp authority is registered under this key. |
 | 5 | `AuthorityAlreadyExists` | An authority with this key is already registered, including a revoked one. |
-| 6 | `AuthorityRevoked` | The authority has been revoked and can no longer attest. |
+| 6 | `AuthorityRevoked` | The authority is revoked and the attested time is at or after its `revoked_at`. Times before `revoked_at` are still accepted. |
 | 7 | `AuthorityExpired` | The attested time is past the authority's validity window. |
-| 8 | `RecordExists` | A timestamp is already recorded for this record id. |
+| 8 | `RecordExists` | A timestamp is already recorded for this record id, or the id was pruned and cannot be reused. |
 | 9 | `RecordNotFound` | No timestamp record exists for this id. |
 | 10 | `FutureTimestamp` | The attested time is more than `MAX_CLOCK_SKEW_SECS` (300 s) ahead of the ledger clock. |
 | 11 | `StaleRenewal` | A renewal's time is not later than the record's latest timestamp. |
 | 12 | `RecordExpired` | The record's validity has ended, so it can no longer be renewed. |
 | 13 | `InvalidValidity` | The record validity period is outside the allowed range (1 to 20 years). |
 | 14 | `InvalidAuthorityValidity` | The authority's validity end is not in the future. |
-| 15 | `HistoryFull` | The authority history has reached `MAX_HISTORY_ENTRIES` (200). |
+| 15 | `HistoryFull` | Retired and no longer returned. Authority changes succeed when the history is full; the oldest entry is dropped and every change is still emitted as an event. |
 | 16 | `InvalidRevocationTime` | A revocation was set to take effect in the future. |
+| 17 | `AuthorityMismatch` | A renewal was signed by a trusted authority other than the one that created the record. Renew with the record's own authority. |
+| 18 | `InvalidSignature` | The attestation's Ed25519 signature does not verify against the authority key. Nothing is stored. |
+| 19 | `RecordValidityMissing` | The stored record validity is missing, usually because instance storage expired. No record is created with the default period in its place. |
+| 20 | `AuthorityNotRevoked` | `reactivate_authority` was called for an authority that is not revoked. Only revoked keys can be reinstated. |
+| 21 | `InvalidRecordHash` | The record hash is all zeros. A placeholder is not a valid anchor for content. |
+| 22 | `RenewalLimitReached` | The record already has `MAX_RENEWALS_PER_RECORD` (100) renewals. |
+| 23 | `AuthorityTermTooLong` | `renew_authority` asked for a `valid_until` further from now than the maximum authority term (default 10 years). |
+| 24 | `InvalidAuthorityTerm` | The maximum authority term is outside the allowed range (1 to 20 years). |
+| 25 | `RecordNotPrunable` | `prune_record` was called before the record's validity and grace period (`expires_at` + grace) had both passed. |
+| 26 | `InvalidGrace` | The grace period is outside the allowed range (30 days to the maximum validity period). |
 
 
 - **`AuthorityExpired`** – the TSA key's window has ended. Renew the authority (`renew_authority`) or use a current key.
-- **`AuthorityRevoked`** – the key is revoked. Obtain attestations from the replacement authority. Revoked keys cannot be re-registered.
+- **`AuthorityRevoked`** – the key is revoked. Obtain attestations from the replacement authority. A revoked key cannot be re-added with `add_authority`; the admin can reinstate it with `reactivate_authority` under the policy in [timestamping.md](timestamping.md#key-reinstatement-policy).
 - **`FutureTimestamp`** – the TSA's clock is ahead of the ledger. Check the relayer's clock sync.
-- **`HistoryFull`** – archive `get_authority_history` off-chain, then start a new deployment if the log has to be reset.
+- **`InvalidRecordHash`** – hash the record content (for example, SHA-256) and submit that digest. Do not submit a zero placeholder.
+- **`RenewalLimitReached`** – the record has used all its renewals. Create a new record for the content, and keep the old one as evidence.
+- **`AuthorityTermTooLong`** – set `valid_until` no further than the maximum term from the current ledger time, or ask the admin to raise the cap with `set_max_authority_term`.
+- **`RecordValidityMissing`** – the contract's instance storage has lapsed. Ask the admin to call `set_record_validity` to restore the stored period, then resubmit. The contract extends instance TTL on admin writes and submissions, so this should only happen after a long period with no activity.
+- **`InvalidSignature`** – the attestation was altered or signed with a different key or domain tag. Re-sign the exact message in [timestamping.md](timestamping.md#integrating-an-external-tsa) with the registered key.
 
 ## Common patterns across all contracts
 

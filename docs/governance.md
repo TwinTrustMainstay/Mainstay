@@ -8,7 +8,7 @@ parameter store. The source of truth is `contracts/governance/src/lib.rs`.
 
 | Term | Meaning |
 | --- | --- |
-| Voting shares | Units held by holders. Minted by the admin with `mint_shares`. Transferable with `transfer_shares`. |
+| Voting shares | Units held by holders. Minted by the admin with `mint_shares`, which is capped per one-day epoch at 10% of the supply at the epoch's first mint (floor 1,000 shares). The `GOV_MINT` event carries `(admin, amount, new_total)`. Transferable with `transfer_shares`. |
 | Voting weight | A voter's share balance at the moment they vote. |
 | Total supply snapshot | Total shares outstanding when the proposal was created. Quorum is measured against this value. |
 | Treasury | A budget ledger (not a token balance). Funded by the admin with `fund_treasury`. Funding grants debit it. |
@@ -24,9 +24,11 @@ Set once in `initialize` through `GovernanceConfig`:
 | `quorum_bps` | `u32` | `1..=10_000` | Minimum turnout as a share of the total supply snapshot. |
 | `approval_threshold_bps` | `u32` | `1..=10_000` | Minimum share of votes cast that must be in favour. |
 | `min_proposal_shares` | `u64` | any | Minimum shares a holder must own to create a proposal. |
+| `execution_delay_secs` | `u64` | any (`0` disables) | Seconds between finalizing a `Passed` proposal and when it may be executed. |
+| `execution_window_secs` | `u64` | `1..` | Seconds, counted from the end of the execution delay, during which a passed proposal can be executed. After that it fails with `ProposalExpired`. |
 
-`initialize` rejects any quorum or threshold outside `1..=10_000` with `InvalidConfig`, and
-rejects a second call with `AlreadyInitialized`.
+`initialize` rejects any quorum or threshold outside `1..=10_000`, and a zero
+`execution_window_secs`, with `InvalidConfig`. It also rejects a second call with `AlreadyInitialized`.
 
 ## Proposal kinds
 
@@ -57,7 +59,10 @@ create_proposal ──► Active ──(voting period ends)──► finalize_pr
    `now < voting_ends_at`. Each holder votes once per proposal. Weight equals the holder's
    current balance. Voting locks the holder's balance until `voting_ends_at`, so the same
    shares cannot be moved and voted again. Each proposal accepts at most
-   `MAX_VOTES_PER_PROPOSAL` (500) votes.
+   `MAX_VOTES_PER_PROPOSAL` (500) votes. A vote must carry at least `MIN_VOTE_WEIGHT_BPS`
+   (1 bps, 0.01%) of total shares at creation, or it fails with `VoteWeightTooLow`. This stops
+   dust accounts from filling the cap. A holder with a larger share can still vote, and a
+   vote that fails this check takes no slot.
 3. **Finalize.** `finalize_proposal` is callable by anyone once `now >= voting_ends_at`. It
    records the outcome. Calling it twice returns `AlreadyFinalized`.
 4. **Execute.** `execute_proposal` is callable by anyone, once, and only for `Passed`
@@ -140,6 +145,7 @@ holders do not count against approval but do count toward quorum only if they vo
 | `AlreadyExecuted` | 15 | Execute called twice. |
 | `InsufficientBudget` | 16 | Funding grant exceeds the treasury balance at execution. |
 | `TooManyVotes` | 17 | Proposal reached `MAX_VOTES_PER_PROPOSAL`. |
+| `VoteWeightTooLow` | 22 | Vote weight is below `MIN_VOTE_WEIGHT_BPS` of total shares at creation. |
 
 ## Related documents
 
