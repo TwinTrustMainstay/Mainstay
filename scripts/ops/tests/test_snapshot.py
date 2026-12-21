@@ -95,6 +95,17 @@ class RoundTripTests(unittest.TestCase):
             with self.assertRaisesRegex(SnapshotError, "already exists"):
                 snapshot.create_snapshot(sample_state(), Path(tmp), network="testnet", now=NOW)
 
+    def test_two_snapshots_with_same_timestamp_get_distinct_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            first = snapshot.create_snapshot(sample_state(), out, network="testnet", now=NOW)
+            second = snapshot.create_snapshot(sample_state(), out, network="testnet", now=NOW)
+
+            self.assertNotEqual(first, second)
+            self.assertTrue(first.exists())
+            self.assertTrue(second.exists())
+            self.assertEqual(len(list(out.glob("snapshot-*.json.gz"))), 2)
+
     def test_inconsistent_state_is_refused_at_creation(self):
         bad = sample_state()
         bad["maintenance"]["9"] = {"history": [{"task": "X"}]}
