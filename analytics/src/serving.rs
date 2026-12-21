@@ -131,4 +131,19 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    #[ignore = "requires ModelRegistry persistence support"]
+    fn registry_manifest_round_trip_preserves_registered_versions() {
+        let mut original = ModelRegistry::new();
+        original.register("failure", 1, model()).unwrap();
+        original.register("failure", 2, model()).unwrap();
+
+        let serialized = original.serialize_with_manifest().unwrap();
+        let restored = ModelRegistry::load_with_manifest(&serialized).unwrap();
+
+        assert_eq!(restored.latest_version("failure"), Some(2));
+        assert_eq!(restored.list(), original.list());
+        assert!(restored.predict("failure", Some(1), &[15.0]).is_ok());
+    }
 }
