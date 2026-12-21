@@ -15,9 +15,10 @@
 //!   A client stores its last cursor and calls `sync` to catch up. If it has
 //!   been away longer than the retained log, `full_resync_required` tells it
 //!   to fetch a full snapshot instead.
-//! * **Rate limiting** – every read/subscribe call is counted in a fixed window
-//!   per registered client. Clients must authenticate, so limits cannot be
-//!   bypassed by changing the call arguments.
+//! * **Rate limiting** – every read/subscribe call is counted in a sliding
+//!   window per registered client, so bursts across a window boundary are
+//!   still limited. Clients must authenticate, so limits cannot be bypassed by
+//!   changing the call arguments.
 //! * **API versioning** – clients register the version they speak. The server
 //!   answers with the negotiated version (the lower of the two) and rejects
 //!   versions below `MIN_API_VERSION`.
@@ -149,11 +150,16 @@ pub struct SnapshotPage {
     pub done: bool,
 }
 
+/// Per-client rate-limit state: the current fixed window and the one before it.
+/// The two counts give a sliding-window estimate (issue #2146).
 #[contracttype]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RateWindow {
     pub window_start: u64,
+    /// Requests counted in the current window.
     pub count: u32,
+    /// Requests counted in the window immediately before `window_start`.
+    pub prev_count: u32,
 }
 
 #[contracttype]
@@ -250,24 +256,48 @@ fn require_registered(env: &Env, client: &Address) -> Result<ClientInfo, Contrac
     Ok(info)
 }
 
-/// Counts one request against the client's fixed window. Fails once the
-/// window's budget is spent; the window resets after `window_secs`.
+/// Counts one request against the client's sliding window. Fails once the
+/// estimated request count reaches the budget.
+///
+/// Windows sit on a fixed grid of `window_secs`. The estimate weights the
+/// previous window by how much of it still overlaps the last `window_secs`:
+///
+/// `estimate = prev_count * (window_secs - elapsed) / window_secs + count`
+///
+/// A burst at the end of one window therefore still counts against the start
+/// of the next, so a client cannot get two full budgets across a boundary.
 fn consume_rate_limit(env: &Env, client: &Address) -> Result<(), ContractError> {
     let cfg = rate_limit_config(env);
     let now = env.ledger().timestamp();
+    let current_start = now - now % cfg.window_secs;
     let key = DataKey::Window(client.clone());
-    let mut window: RateWindow = env.storage().persistent().get(&key).unwrap_or(RateWindow {
-        window_start: now,
-        count: 0,
-    });
+    let mut window: RateWindow =
+        env.storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(RateWindow {
+                window_start: current_start,
+                count: 0,
+                prev_count: 0,
+            });
 
-    if now.saturating_sub(window.window_start) >= cfg.window_secs {
-        window = RateWindow {
-            window_start: now,
-            count: 0,
+    // Roll forward when `now` is in a later window. Only the window directly
+    // before the current one still counts; anything older has no weight.
+    if window.window_start != current_start {
+        window.prev_count = if current_start.saturating_sub(window.window_start) == cfg.window_secs {
+            window.count
+        } else {
+            0
         };
+        window.count = 0;
+        window.window_start = current_start;
     }
-    if window.count >= cfg.max_requests {
+
+    let elapsed = now - window.window_start;
+    let previous_weight = u64::from(window.prev_count) * (cfg.window_secs - elapsed)
+        / cfg.window_secs;
+    let estimate = previous_weight + u64::from(window.count);
+    if estimate >= u64::from(cfg.max_requests) {
         return Err(ContractError::RateLimitExceeded);
     }
 
@@ -573,8 +603,9 @@ impl MobileApi {
         client.require_auth();
         ensure_not_paused(&env)?;
         require_registered(&env, &client)?;
-        consume_rate_limit(&env, &client)?;
+        // Validate before charging, so a malformed request does not use up quota (issue #2147).
         validate_limit(limit)?;
+        consume_rate_limit(&env, &client)?;
         read_page(&env, since_seq, limit, None, MAX_SCAN_PER_CALL)
     }
 
@@ -583,10 +614,11 @@ impl MobileApi {
         client.require_auth();
         ensure_not_paused(&env)?;
         require_registered(&env, &client)?;
-        consume_rate_limit(&env, &client)?;
+        // Validate before charging, so a malformed request does not use up quota (issue #2147).
         if topics.is_empty() || topics.len() > MAX_SUBSCRIPTION_TOPICS {
             return Err(ContractError::InvalidTopics);
         }
+        consume_rate_limit(&env, &client)?;
         let key = DataKey::Subscription(client.clone());
         env.storage().persistent().set(&key, &topics);
         extend_persistent_ttl(&env, key);
@@ -756,13 +788,14 @@ impl MobileApi {
         client.require_auth();
         ensure_not_paused(&env)?;
         require_registered(&env, &client)?;
-        consume_rate_limit(&env, &client)?;
+        // Validate and look up the subscription before charging the window (issue #2147).
         validate_limit(limit)?;
         let topics: Vec<Symbol> = env
             .storage()
             .persistent()
-            .get(&DataKey::Subscription(client))
+            .get(&DataKey::Subscription(client.clone()))
             .ok_or(ContractError::NoSubscription)?;
+        consume_rate_limit(&env, &client)?;
         read_page(&env, since_seq, limit, Some(topics), MAX_SCAN_PER_CALL)
     }
 }

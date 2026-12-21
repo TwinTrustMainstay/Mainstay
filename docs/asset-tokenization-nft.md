@@ -10,6 +10,9 @@ Tracking issue: #1736. Contract: `contracts/asset-nft`.
   returns the owner for any tokenized asset.
 - **Metadata sync.** `sync_metadata` (admin only) refreshes the URI, collateral score and
   maintenance count from the asset registry. `synced_at` records the last sync.
+- **Staleness.** Synced metadata older than the maximum sync age (default 30 days, set with
+  `set_max_sync_age`; `0` disables the check) is flagged `stale` by `get_token`, and `buy` refuses
+  to sell the NFT until the admin re-syncs it.
 - **Listings.** The owner lists an NFT at a price in the payment token. `cancel_listing` removes
   it. A listed NFT cannot be transferred until delisted, so a sale can't race a transfer.
   An NFT holds at most one listing: a second `list_for_sale` fails with `AlreadyListed` (error

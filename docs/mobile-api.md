@@ -91,12 +91,9 @@ capped at `MAX_PAGE_SIZE` (100).
 
 ## Rate limiting
 
-Each registered client has a fixed window (default 60 requests per 60 seconds),
+Each registered client has a sliding window (default 60 requests per 60 seconds),
 set by the admin with `set_rate_limit` within the bounds
-`1..=10_000` requests and `1..=86_400` seconds. `sync`, `pull_notifications`,
-`get_snapshot_page`, `subscribe`, `add_topics`, `remove_topics` and
-`unsubscribe` count against the window. Calls refused with `Paused` do not. Clients must
-authenticate, so the limit cannot be bypassed by changing arguments.
+`1..=10_000` requests and `1..=86_400` seconds. The window is kept on a fixed grid, and the previous grid window still counts toward the estimate in proportion to how much of it overlaps the last `window_secs`, so a burst at the end of one window cannot be repeated at the start of the next. `sync`, `pull_notifications`, `get_snapshot_page`, `subscribe`, `add_topics` and `remove_topics` count against the window. Requests that fail validation (an out-of-range `limit`, invalid topics, or a `pull_notifications` call without a subscription) are rejected before they are charged. `unsubscribe` is not rate limited. Calls refused with `Paused` do not count. Clients must authenticate, so the limit cannot be bypassed by changing arguments.
 
 ## Versioning policy
 
