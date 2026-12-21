@@ -5,14 +5,16 @@
 //! timestamp authority (TSA) has signed it:
 //!
 //! * **Authorities.** The admin registers TSA Ed25519 public keys with a
-//!   validity window. Authorities can be renewed and revoked. Every change is
-//!   recorded in an append-only history.
+//!   validity window and a bounded term. Authorities can be renewed and revoked.
+//!   Every change is emitted as an event, and the most recent changes are kept
+//!   in a bounded history. Authority changes are never blocked by that history.
 //! * **Creation proof.** A TSA signs `TSA_DOMAIN || record_id || record_hash || timestamp`.
 //!   `submit_timestamp` verifies the signature and stores the record with its
 //!   signature, so `get_timestamped_record` proves when the record existed.
 //! * **Expiry and renewal.** Each timestamp expires after the configured
 //!   validity period. `renew_timestamp` extends it with a newer TSA signature
-//!   over `RENEWAL_DOMAIN || ...`, so the chain of attestations stays verifiable.
+//!   over `RENEWAL_DOMAIN || ...`. Every accepted renewal is kept (up to a bound)
+//!   and exposed by `get_renewal_history`, so the full chain stays provable.
 //! * **Revocation.** If an authority is revoked, timestamps it issued at or
 //!   after the revocation time are no longer valid.
 //!
@@ -25,6 +27,7 @@
 #[cfg(test)]
 mod test;
 
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, Address, Bytes, BytesN, Env,
     Symbol, Vec,
@@ -42,8 +45,26 @@ pub const MIN_RECORD_VALIDITY_SECS: u64 = 365 * 24 * 60 * 60;
 pub const MAX_RECORD_VALIDITY_SECS: u64 = 20 * 365 * 24 * 60 * 60;
 /// A TSA attestation may be at most this far ahead of the ledger clock.
 pub const MAX_CLOCK_SKEW_SECS: u64 = 300;
-/// Authority history entries retained for audit.
+/// Authority history entries kept in contract state. Once full, the oldest entry
+/// is dropped. Every change is also emitted as an event, so the complete audit
+/// trail remains available off-chain.
 pub const MAX_HISTORY_ENTRIES: u32 = 200;
+/// Renewals kept per record. Once a record has this many, further renewals are rejected.
+pub const MAX_RENEWALS_PER_RECORD: u32 = 100;
+/// Default longest term an authority may be extended to, measured from the ledger time of the change (10 years).
+pub const DEFAULT_MAX_AUTHORITY_TERM_SECS: u64 = 10 * 365 * 24 * 60 * 60;
+/// Shortest authority term cap an admin may configure (1 year).
+pub const MIN_AUTHORITY_TERM_SECS: u64 = 365 * 24 * 60 * 60;
+/// Longest authority term cap an admin may configure (20 years).
+pub const MAX_AUTHORITY_TERM_SECS: u64 = 20 * 365 * 24 * 60 * 60;
+/// Longest signed attestation message: the longest domain tag plus `record_id`, `record_hash` and `timestamp`.
+const MAX_MESSAGE_LEN: usize = 128;
+/// Approximate ledgers per day at the ~5 s ledger close time.
+const LEDGERS_PER_DAY: u32 = 17_280;
+/// Instance storage is extended once its remaining TTL drops below this (7 days).
+const INSTANCE_TTL_THRESHOLD: u32 = 7 * LEDGERS_PER_DAY;
+/// Instance storage TTL after each extension (30 days).
+const INSTANCE_TTL_EXTEND_TO: u32 = 30 * LEDGERS_PER_DAY;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -73,10 +94,29 @@ pub enum ContractError {
     InvalidValidity = 13,
     /// The authority.s validity end is not in the future.
     InvalidAuthorityValidity = 14,
-    /// The authority history has reached `MAX_HISTORY_ENTRIES`.
+    /// Retired. Authority changes are no longer rejected when the history is full;
+    /// the oldest history entry is dropped instead. The discriminant is kept so
+    /// existing clients still decode the enum.
     HistoryFull = 15,
     /// A revocation cannot take effect in the future.
     InvalidRevocationTime = 16,
+    /// A renewal was signed by an authority other than the one that created the record.
+    AuthorityMismatch = 17,
+    /// The attestation's Ed25519 signature does not verify against the authority key.
+    InvalidSignature = 18,
+    /// The stored record validity is missing, for example because instance storage expired.
+    /// Records are not given the default validity in its place.
+    RecordValidityMissing = 19,
+    /// Only a revoked authority can be reinstated.
+    AuthorityNotRevoked = 20,
+    /// The record hash is all zeros, a placeholder rather than real content.
+    InvalidRecordHash = 21,
+    /// The record already has `MAX_RENEWALS_PER_RECORD` renewals.
+    RenewalLimitReached = 22,
+    /// The authority would be valid for longer than the maximum term from now.
+    AuthorityTermTooLong = 23,
+    /// The configured maximum authority term is outside the allowed bounds.
+    InvalidAuthorityTerm = 24,
 }
 
 #[contracttype]
@@ -86,16 +126,25 @@ pub struct Authority {
     pub added_at: u64,
     /// Attestations with a time after this are rejected.
     pub valid_until: u64,
-    /// Set by revocation. Timestamps at or after this time are invalid, and no new
-    /// attestations are accepted. The admin may backdate this to when a key was compromised.
+    /// Set by revocation. Attestations to a time at or after this are refused, and
+    /// timestamps earlier than it stay acceptable. The admin may backdate this to when a key was compromised.
     pub revoked_at: Option<u64>,
+}
+
+/// A period during which an authority was revoked and then reinstated. Times in
+/// `[from, until)` stay refused even after the key is back in service.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RevokedWindow {
+    pub from: u64,
+    pub until: u64,
 }
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AuthorityEvent {
     pub key: BytesN<32>,
-    /// `added`, `renewed`, or `revoked`.
+    /// `added`, `renewed`, `revoked`, or `reinstate`.
     pub action: Symbol,
     pub at: u64,
     pub valid_until: u64,
@@ -113,9 +162,22 @@ pub struct TimestampedRecord {
     /// The latest attested time. Equals `created_at` until the record is renewed.
     pub last_timestamp: u64,
     pub renewal_count: u32,
-    /// Signature of the latest renewal, if any.
+    /// Signature of the latest renewal, if any. The full list is in `get_renewal_history`.
     pub renewal_signature: Option<BytesN<64>>,
     pub expires_at: u64,
+}
+
+/// One accepted renewal of a record.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RenewalEntry {
+    /// The authority that signed this renewal. It may differ from the record's creation authority.
+    pub authority: BytesN<32>,
+    /// The attested time this renewal extended the record to.
+    pub timestamp: u64,
+    pub signature: BytesN<64>,
+    /// Ledger time at which the renewal was accepted.
+    pub recorded_at: u64,
 }
 
 #[contracttype]
@@ -123,9 +185,21 @@ pub struct TimestampedRecord {
 enum DataKey {
     Admin,
     RecordValidity,
+    MaxAuthorityTerm,
     Authority(BytesN<32>),
     History,
     Record(u64),
+    Renewals(u64),
+    /// Closed revoked periods of an authority, recorded when it is reinstated.
+    Reinstated(BytesN<32>),
+}
+
+/// Keeps instance storage (admin, record validity) alive. Called on admin writes
+/// and on submissions, so the stored validity cannot expire while the contract is in use.
+fn bump_instance(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
 }
 
 fn require_admin(env: &Env, admin: &Address) -> Result<(), ContractError> {
@@ -138,14 +212,18 @@ fn require_admin(env: &Env, admin: &Address) -> Result<(), ContractError> {
     if *admin != stored {
         return Err(ContractError::UnauthorizedAdmin);
     }
+    bump_instance(env);
     Ok(())
 }
 
-fn record_validity(env: &Env) -> u64 {
+/// The validity period applied to new and renewed records. It is set in
+/// `initialize`, so a missing value means instance storage has lapsed. An error is
+/// returned rather than the default, so records are never given a validity the admin did not set.
+fn record_validity(env: &Env) -> Result<u64, ContractError> {
     env.storage()
         .instance()
         .get(&DataKey::RecordValidity)
-        .unwrap_or(DEFAULT_RECORD_VALIDITY_SECS)
+        .ok_or(ContractError::RecordValidityMissing)
 }
 
 fn load_authority(env: &Env, key: &BytesN<32>) -> Result<Authority, ContractError> {
@@ -155,18 +233,51 @@ fn load_authority(env: &Env, key: &BytesN<32>) -> Result<Authority, ContractErro
         .ok_or(ContractError::AuthorityNotFound)
 }
 
-fn append_history(env: &Env, event: AuthorityEvent) -> Result<(), ContractError> {
+fn max_authority_term(env: &Env) -> u64 {
+    env.storage()
+        .instance()
+        .get(&DataKey::MaxAuthorityTerm)
+        .unwrap_or(DEFAULT_MAX_AUTHORITY_TERM_SECS)
+}
+
+/// Appends to the bounded history, dropping the oldest entry once it is full.
+/// Infallible, so authority changes (revocation in particular) cannot be blocked
+/// by history growth. The callers also publish an event, which keeps the full trail.
+fn append_history(env: &Env, event: AuthorityEvent) {
     let mut history: Vec<AuthorityEvent> = env
         .storage()
         .persistent()
         .get(&DataKey::History)
         .unwrap_or(Vec::new(env));
     if history.len() >= MAX_HISTORY_ENTRIES {
-        return Err(ContractError::HistoryFull);
+        history.pop_front();
     }
     history.push_back(event);
     env.storage().persistent().set(&DataKey::History, &history);
-    Ok(())
+}
+
+/// An all-zero hash is a placeholder that could stand for any content.
+fn is_zero_hash(hash: &BytesN<32>) -> bool {
+    hash.to_array() == [0u8; 32]
+}
+
+/// Verifies an Ed25519 signature over `msg` without trapping.
+///
+/// The host `ed25519_verify` aborts the invocation on a bad signature, so it
+/// cannot report a typed result. This check runs in software and returns `false`
+/// for any signature or key that does not verify.
+fn ed25519_verifies(msg: &Bytes, public_key: &BytesN<32>, signature: &BytesN<64>) -> bool {
+    let len = msg.len() as usize;
+    if len > MAX_MESSAGE_LEN {
+        return false;
+    }
+    let mut buf = [0u8; MAX_MESSAGE_LEN];
+    msg.copy_into_slice(&mut buf[..len]);
+    let Ok(key) = VerifyingKey::from_bytes(&public_key.to_array()) else {
+        return false;
+    };
+    let sig = Signature::from_bytes(&signature.to_array());
+    key.verify(&buf[..len], &sig).is_ok()
 }
 
 /// Builds the signed message: `domain || record_id (8 bytes BE) || record_hash || timestamp (8 bytes BE)`.
@@ -184,15 +295,41 @@ fn attestation_message(
     msg
 }
 
-/// Checks that `authority` may attest to `timestamp` at ledger time `now`.
+/// True if `authority` may not attest to `timestamp`. That is the case from its
+/// current `revoked_at` onward, and inside any period it was revoked for before being
+/// reinstated. Earlier times stay acceptable.
+fn in_revoked_window(env: &Env, authority: &Authority, timestamp: u64) -> bool {
+    if let Some(revoked_at) = authority.revoked_at {
+        if timestamp >= revoked_at {
+            return true;
+        }
+    }
+    let windows: Vec<RevokedWindow> = env
+        .storage()
+        .persistent()
+        .get(&DataKey::Reinstated(authority.key.clone()))
+        .unwrap_or(Vec::new(env));
+    windows
+        .iter()
+        .any(|w| w.from <= timestamp && timestamp < w.until)
+}
+
+/// Checks that `authority` may attest to, or renew a record to, `timestamp` at ledger time `now`.
+/// Both creation and renewal use the revocation window, so a revoked authority cannot
+/// extend a record into the period it was revoked for.
 fn check_authority_window(
+    env: &Env,
     authority: &Authority,
     timestamp: u64,
     now: u64,
 ) -> Result<(), ContractError> {
-    if authority.revoked_at.is_some() {
+    if in_revoked_window(env, authority, timestamp) {
         return Err(ContractError::AuthorityRevoked);
     }
+    check_time_window(authority, timestamp, now)
+}
+
+fn check_time_window(authority: &Authority, timestamp: u64, now: u64) -> Result<(), ContractError> {
     if timestamp > authority.valid_until {
         return Err(ContractError::AuthorityExpired);
     }
@@ -217,7 +354,29 @@ impl Timestamping {
         env.storage()
             .instance()
             .set(&DataKey::RecordValidity, &DEFAULT_RECORD_VALIDITY_SECS);
+        bump_instance(&env);
         Ok(())
+    }
+
+    /// Sets the longest term, from the ledger time of a change, that `renew_authority`
+    /// may extend an authority to. Admin only.
+    pub fn set_max_authority_term(
+        env: Env,
+        admin: Address,
+        secs: u64,
+    ) -> Result<(), ContractError> {
+        require_admin(&env, &admin)?;
+        if !(MIN_AUTHORITY_TERM_SECS..=MAX_AUTHORITY_TERM_SECS).contains(&secs) {
+            return Err(ContractError::InvalidAuthorityTerm);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxAuthorityTerm, &secs);
+        Ok(())
+    }
+
+    pub fn get_max_authority_term(env: Env) -> u64 {
+        max_authority_term(&env)
     }
 
     /// Sets how long a timestamp stays valid before it must be renewed. Admin only.
@@ -232,7 +391,9 @@ impl Timestamping {
         Ok(())
     }
 
-    pub fn get_record_validity(env: Env) -> u64 {
+    /// Returns the validity period applied to records. Errors with
+    /// `RecordValidityMissing` if it is no longer stored.
+    pub fn get_record_validity(env: Env) -> Result<u64, ContractError> {
         record_validity(&env)
     }
 
@@ -268,7 +429,7 @@ impl Timestamping {
                 at: now,
                 valid_until,
             },
-        )?;
+        );
         env.events().publish((symbol_short!("TSA_ADD"),), key);
         Ok(())
     }
@@ -289,6 +450,9 @@ impl Timestamping {
         if valid_until <= now {
             return Err(ContractError::InvalidAuthorityValidity);
         }
+        if valid_until > now.saturating_add(max_authority_term(&env)) {
+            return Err(ContractError::AuthorityTermTooLong);
+        }
         authority.valid_until = valid_until;
         env.storage()
             .persistent()
@@ -301,14 +465,15 @@ impl Timestamping {
                 at: now,
                 valid_until,
             },
-        )?;
+        );
         env.events().publish((symbol_short!("TSA_REN"),), key);
         Ok(())
     }
 
     /// Revokes an authority from `effective_from`. Timestamps it issued at or after
-    /// that time become invalid, and it can issue nothing new. `effective_from` may be
-    /// in the past (for a key compromised earlier), but not the future. Admin only.
+    /// that time become invalid, and it cannot attest to any time at or after it.
+    /// Earlier times remain acceptable. `effective_from` may be in the past (for a key
+    /// compromised earlier), but not the future. Admin only.
     pub fn revoke_authority(
         env: Env,
         admin: Address,
@@ -336,8 +501,61 @@ impl Timestamping {
                 at: now,
                 valid_until: authority.valid_until,
             },
-        )?;
+        );
         env.events().publish((symbol_short!("TSA_REV"),), key);
+        Ok(())
+    }
+
+    /// Reinstates a revoked authority, valid until `valid_until`. Admin only.
+    ///
+    /// Policy: timestamps the authority attested to during its revoked period
+    /// (from its `revoked_at` up to the moment of reinstatement) stay invalid. So a
+    /// compromised key cannot have forged times revived by reinstating it. The key
+    /// can attest to other times again. The reinstatement is recorded in the history
+    /// with the `reinstate` action.
+    pub fn reactivate_authority(
+        env: Env,
+        admin: Address,
+        key: BytesN<32>,
+        valid_until: u64,
+    ) -> Result<(), ContractError> {
+        require_admin(&env, &admin)?;
+        let now = env.ledger().timestamp();
+        let mut authority = load_authority(&env, &key)?;
+        let revoked_at = authority
+            .revoked_at
+            .ok_or(ContractError::AuthorityNotRevoked)?;
+        if valid_until <= now {
+            return Err(ContractError::InvalidAuthorityValidity);
+        }
+
+        let window_key = DataKey::Reinstated(key.clone());
+        let mut windows: Vec<RevokedWindow> = env
+            .storage()
+            .persistent()
+            .get(&window_key)
+            .unwrap_or(Vec::new(&env));
+        windows.push_back(RevokedWindow {
+            from: revoked_at,
+            until: now,
+        });
+        env.storage().persistent().set(&window_key, &windows);
+
+        authority.revoked_at = None;
+        authority.valid_until = valid_until;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Authority(key.clone()), &authority);
+        append_history(
+            &env,
+            AuthorityEvent {
+                key: key.clone(),
+                action: symbol_short!("reinstate"),
+                at: now,
+                valid_until,
+            },
+        );
+        env.events().publish((symbol_short!("TSA_RST"),), key);
         Ok(())
     }
 
@@ -345,7 +563,8 @@ impl Timestamping {
         load_authority(&env, &key)
     }
 
-    /// Full authority change history, oldest first.
+    /// Most recent authority changes, oldest first. Holds at most `MAX_HISTORY_ENTRIES`
+    /// entries. Older changes are also emitted as events.
     pub fn get_authority_history(env: Env) -> Vec<AuthorityEvent> {
         env.storage()
             .persistent()
@@ -365,16 +584,23 @@ impl Timestamping {
         authority: BytesN<32>,
         signature: BytesN<64>,
     ) -> Result<(), ContractError> {
+        if is_zero_hash(&record_hash) {
+            return Err(ContractError::InvalidRecordHash);
+        }
         let record_key = DataKey::Record(record_id);
         if env.storage().persistent().has(&record_key) {
             return Err(ContractError::RecordExists);
         }
         let auth = load_authority(&env, &authority)?;
         let now = env.ledger().timestamp();
-        check_authority_window(&auth, timestamp, now)?;
+        check_authority_window(&env, &auth, timestamp, now)?;
 
         let msg = attestation_message(&env, TSA_DOMAIN, record_id, &record_hash, timestamp);
-        env.crypto().ed25519_verify(&authority, &msg, &signature);
+        if !ed25519_verifies(&msg, &authority, &signature) {
+            return Err(ContractError::InvalidSignature);
+        }
+        let validity = record_validity(&env)?;
+        bump_instance(&env);
 
         let record = TimestampedRecord {
             record_id,
@@ -385,7 +611,7 @@ impl Timestamping {
             last_timestamp: timestamp,
             renewal_count: 0,
             renewal_signature: None,
-            expires_at: timestamp + record_validity(&env),
+            expires_at: timestamp + validity,
         };
         env.storage().persistent().set(&record_key, &record);
         env.events()
@@ -393,8 +619,11 @@ impl Timestamping {
         Ok(())
     }
 
-    /// Extends a record with a later TSA attestation. The record must not have
-    /// expired. The new time must be later than `last_timestamp`.
+    /// Extends a record with a later attestation from the authority that created
+    /// it. The record must not have expired, and the new time must be later than
+    /// `last_timestamp`. A renewal signed by any other authority is rejected with
+    /// `AuthorityMismatch`. If that authority has been revoked, the renewal time
+    /// must be before `revoked_at`.
     pub fn renew_timestamp(
         env: Env,
         record_id: u64,
@@ -408,6 +637,9 @@ impl Timestamping {
             .persistent()
             .get(&record_key)
             .ok_or(ContractError::RecordNotFound)?;
+        if authority != record.authority {
+            return Err(ContractError::AuthorityMismatch);
+        }
         let now = env.ledger().timestamp();
         if now >= record.expires_at {
             return Err(ContractError::RecordExpired);
@@ -415,8 +647,17 @@ impl Timestamping {
         if timestamp <= record.last_timestamp {
             return Err(ContractError::StaleRenewal);
         }
+        let renewals_key = DataKey::Renewals(record_id);
+        let mut renewals: Vec<RenewalEntry> = env
+            .storage()
+            .persistent()
+            .get(&renewals_key)
+            .unwrap_or(Vec::new(&env));
+        if renewals.len() >= MAX_RENEWALS_PER_RECORD {
+            return Err(ContractError::RenewalLimitReached);
+        }
         let auth = load_authority(&env, &authority)?;
-        check_authority_window(&auth, timestamp, now)?;
+        check_authority_window(&env, &auth, timestamp, now)?;
 
         let msg = attestation_message(
             &env,
@@ -425,12 +666,24 @@ impl Timestamping {
             &record.record_hash,
             timestamp,
         );
-        env.crypto().ed25519_verify(&authority, &msg, &signature);
+        if !ed25519_verifies(&msg, &authority, &signature) {
+            return Err(ContractError::InvalidSignature);
+        }
+        let validity = record_validity(&env)?;
+        bump_instance(&env);
+
+        renewals.push_back(RenewalEntry {
+            authority,
+            timestamp,
+            signature: signature.clone(),
+            recorded_at: now,
+        });
+        env.storage().persistent().set(&renewals_key, &renewals);
 
         record.last_timestamp = timestamp;
         record.renewal_count += 1;
         record.renewal_signature = Some(signature);
-        record.expires_at = timestamp + record_validity(&env);
+        record.expires_at = timestamp + validity;
         env.storage().persistent().set(&record_key, &record);
         env.events()
             .publish((symbol_short!("TS_REN"), record_id), timestamp);
@@ -448,10 +701,26 @@ impl Timestamping {
             .ok_or(ContractError::RecordNotFound)
     }
 
-    /// Re-checks the stored creation signature, and the renewal signature if
-    /// present, against the authority key. Returns `true` if they verify. The host
-    /// traps if a signature does not verify, which cannot happen for records
-    /// accepted by this contract.
+    /// Every accepted renewal of a record, oldest first. Empty if the record was
+    /// never renewed. Each entry names the authority that signed it, so the chain
+    /// can be checked against the authorities as they were.
+    pub fn get_renewal_history(
+        env: Env,
+        record_id: u64,
+    ) -> Result<Vec<RenewalEntry>, ContractError> {
+        if !env.storage().persistent().has(&DataKey::Record(record_id)) {
+            return Err(ContractError::RecordNotFound);
+        }
+        Ok(env
+            .storage()
+            .persistent()
+            .get(&DataKey::Renewals(record_id))
+            .unwrap_or(Vec::new(&env)))
+    }
+
+    /// Re-checks the stored creation signature and every renewal signature against
+    /// the authority that signed it. Returns `false` if any of them does not verify,
+    /// so a tampered record is reported rather than trapping the caller.
     pub fn verify_timestamp_signature(env: Env, record_id: u64) -> Result<bool, ContractError> {
         let record: TimestampedRecord = env
             .storage()
@@ -465,18 +734,42 @@ impl Timestamping {
             &record.record_hash,
             record.created_at,
         );
-        env.crypto()
-            .ed25519_verify(&record.authority, &creation, &record.creation_signature);
-        if let Some(sig) = record.renewal_signature.clone() {
-            let renewal = attestation_message(
+        if !ed25519_verifies(&creation, &record.authority, &record.creation_signature) {
+            return Ok(false);
+        }
+
+        let renewals: Vec<RenewalEntry> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Renewals(record_id))
+            .unwrap_or(Vec::new(&env));
+        for entry in renewals.iter() {
+            let msg = attestation_message(
                 &env,
                 RENEWAL_DOMAIN,
                 record_id,
                 &record.record_hash,
-                record.last_timestamp,
+                entry.timestamp,
             );
-            env.crypto()
-                .ed25519_verify(&record.authority, &renewal, &sig);
+            if !ed25519_verifies(&msg, &entry.authority, &entry.signature) {
+                return Ok(false);
+            }
+        }
+        // Records renewed before renewal history existed only have the latest
+        // renewal stored on the record itself.
+        if renewals.is_empty() {
+            if let Some(sig) = record.renewal_signature.clone() {
+                let renewal = attestation_message(
+                    &env,
+                    RENEWAL_DOMAIN,
+                    record_id,
+                    &record.record_hash,
+                    record.last_timestamp,
+                );
+                if !ed25519_verifies(&renewal, &record.authority, &sig) {
+                    return Ok(false);
+                }
+            }
         }
         Ok(true)
     }
@@ -494,9 +787,6 @@ impl Timestamping {
             return Ok(false);
         }
         let auth = load_authority(&env, &record.authority)?;
-        Ok(match auth.revoked_at {
-            Some(revoked_at) => record.last_timestamp < revoked_at,
-            None => true,
-        })
+        Ok(!in_revoked_window(&env, &auth, record.last_timestamp))
     }
 }

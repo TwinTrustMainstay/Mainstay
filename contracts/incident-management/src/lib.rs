@@ -13,10 +13,10 @@ mod property;
 #[cfg(test)]
 mod test;
 
-use shared::{extend_persistent_ttl, require_admin};
+use shared::{extend_persistent_ttl, require_admin, TTL_TARGET, TTL_THRESHOLD};
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, Address,
-    Env, String, Vec,
+    contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short,
+    xdr::ToXdr, Address, BytesN, Env, String, Vec,
 };
 
 #[contracterror]
@@ -41,8 +41,13 @@ pub enum ContractError {
     EmptyField = 8,
     /// Caller is not the owner of the action item.
     NotActionItemOwner = 9,
+    /// A new incident would reuse an id that already holds a record. This means the id
+    /// counter has fallen out of step with storage, so the write is refused.
+    IncidentIdExists = 10,
+    /// The incident is `Closed`, so its records can no longer change.
+    IncidentClosed = 11,
     /// The reporter already has `MAX_OPEN_PER_REPORTER` incidents that are not yet closed.
-    ReporterLimitReached = 10,
+    ReporterLimitReached = 12,
 }
 
 /// Maximum number of incidents one reporter may hold that are not yet `Closed`.
@@ -132,10 +137,32 @@ fn load_incident(env: &Env, id: u64) -> Incident {
         .unwrap_or_else(|| panic_with_error!(env, ContractError::IncidentNotFound))
 }
 
+/// Instance storage holds the id counter and the admin. It shares one TTL, so every write
+/// refreshes it. Otherwise the counter could expire while incident records still exist.
+fn extend_instance_ttl(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(TTL_THRESHOLD, TTL_TARGET);
+}
+
+/// Stores a newly opened incident. Refuses to overwrite an id that already has a record.
+fn create_incident(env: &Env, incident: &Incident) {
+    if env
+        .storage()
+        .persistent()
+        .has(&DataKey::Incident(incident.id))
+    {
+        panic_with_error!(env, ContractError::IncidentIdExists);
+    }
+    save_incident(env, incident);
+}
+
+/// Writes an existing incident back to storage. Callers load the incident first.
 fn save_incident(env: &Env, incident: &Incident) {
     let key = DataKey::Incident(incident.id);
     env.storage().persistent().set(&key, incident);
     extend_persistent_ttl(env, key);
+    extend_instance_ttl(env);
 }
 
 fn load_action_items(env: &Env, id: u64) -> Vec<ActionItem> {
@@ -149,6 +176,7 @@ fn save_action_items(env: &Env, id: u64, items: &Vec<ActionItem>) {
     let key = DataKey::ActionItems(id);
     env.storage().persistent().set(&key, items);
     extend_persistent_ttl(env, key);
+    extend_instance_ttl(env);
 }
 
 fn open_count(env: &Env, reporter: &Address) -> u32 {
@@ -184,6 +212,7 @@ impl IncidentManagement {
         }
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::NextId, &1u64);
+        extend_instance_ttl(&env);
     }
 
     /// Opens a new incident and returns its id.
@@ -228,7 +257,7 @@ impl IncidentManagement {
             root_cause: String::from_str(&env, ""),
             reopen_count: 0,
         };
-        save_incident(&env, &incident);
+        create_incident(&env, &incident);
         env.storage().instance().set(&DataKey::NextId, &(id + 1));
 
         env.storage().persistent().set(&title_key, &(id, now));
@@ -331,19 +360,28 @@ impl IncidentManagement {
 
     /// Records the root cause for an incident. Admin only. The incident must be `Resolved`
     /// or `Closed`, so the postmortem reflects a finished investigation.
+    /// Once the incident is `Closed` the root cause is immutable. The event carries a SHA-256
+    /// hash of the previous and new text, so each change is auditable without storing history.
     pub fn record_postmortem(env: Env, admin: Address, id: u64, root_cause: String) {
         require_stored_admin(&env, &admin);
         if root_cause.is_empty() {
             panic_with_error!(&env, ContractError::EmptyField);
         }
         let mut incident = load_incident(&env, id);
-        if !matches!(incident.status, Status::Resolved | Status::Closed) {
+        if incident.status == Status::Closed {
+            panic_with_error!(&env, ContractError::IncidentClosed);
+        }
+        if incident.status != Status::Resolved {
             panic_with_error!(&env, ContractError::InvalidTransition);
         }
+
+        let previous_hash = text_hash(&env, &incident.root_cause);
+        let new_hash = text_hash(&env, &root_cause);
         incident.root_cause = root_cause;
         save_incident(&env, &incident);
 
-        env.events().publish((symbol_short!("inc_pm"),), id);
+        env.events()
+            .publish((symbol_short!("inc_pm"),), (id, previous_hash, new_hash));
     }
 
     /// Adds a lessons-learned action item to an incident. Admin only. Returns the item id.
@@ -378,6 +416,11 @@ impl IncidentManagement {
     /// Marks an action item complete. Only the item's owner may do this.
     pub fn complete_action_item(env: Env, owner: Address, id: u64, item_id: u32) {
         owner.require_auth();
+        // Items are part of the record. Once the incident is closed, the sign-off point has
+        // passed and nothing on it may change.
+        if load_incident(&env, id).status == Status::Closed {
+            panic_with_error!(&env, ContractError::IncidentClosed);
+        }
         let mut items = load_action_items(&env, id);
 
         let mut found = false;
@@ -414,6 +457,13 @@ impl IncidentManagement {
     pub fn get_incident_count(env: Env) -> u64 {
         env.storage().instance().get(&DataKey::NextId).unwrap_or(1) - 1
     }
+}
+
+/// SHA-256 of the XDR encoding of a text field. The XDR form includes the length, so two
+/// different strings never share an encoding.
+fn text_hash(env: &Env, text: &String) -> BytesN<32> {
+    let bytes = text.clone().to_xdr(env);
+    env.crypto().sha256(&bytes).to_bytes()
 }
 
 fn is_major(severity: Severity) -> bool {

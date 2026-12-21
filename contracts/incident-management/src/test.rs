@@ -1,12 +1,15 @@
 #![cfg(test)]
 
 use crate::{
-    IncidentManagement, IncidentManagementClient, Severity, Status, DUPLICATE_WINDOW_SECS,
+    DataKey, IncidentManagement, IncidentManagementClient, Severity, Status, DUPLICATE_WINDOW_SECS,
     MAX_OPEN_PER_REPORTER,
 };
+use soroban_sdk::testutils::storage::{Instance as _, Persistent as _};
+use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{
-    symbol_short, testutils::Address as _, testutils::Events, testutils::Ledger as _, vec, Address,
-    Env, IntoVal, String, TryFromVal,
+    symbol_short,
+    testutils::{Address as _, Events, Ledger as _},
+    vec, Address, Env, IntoVal, String, TryFromVal,
 };
 
 fn setup(env: &Env) -> (IncidentManagementClient<'_>, Address) {
@@ -278,7 +281,7 @@ fn add_action_item_emits_event() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #10)")]
+#[should_panic(expected = "Error(Contract, #12)")]
 fn reporter_cannot_exceed_open_limit() {
     let env = Env::default();
     let (client, _admin) = setup(&env);
@@ -458,4 +461,132 @@ fn first_resolved_at_is_kept_across_reopen() {
     assert_eq!(again.first_resolved_at, 5_000);
     assert_eq!(again.resolved_at, 12_000);
     assert_eq!(again.reopen_count, 1);
+}
+
+#[test]
+fn instance_storage_ttl_is_extended_on_incident_writes() {
+    let env = Env::default();
+    let (client, _admin) = setup(&env);
+    open(&env, &client, Severity::Sev3);
+
+    let ttl = env.as_contract(&client.address, || env.storage().instance().get_ttl());
+    assert!(ttl >= shared::TTL_THRESHOLD);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #10)")]
+fn ids_are_never_reused_when_the_counter_is_lost() {
+    let env = Env::default();
+    let (client, _admin) = setup(&env);
+    let first = open(&env, &client, Severity::Sev3);
+    assert_eq!(first, 1);
+
+    // Simulate the id counter expiring while the persistent incident record survives.
+    env.as_contract(&client.address, || {
+        env.storage().instance().remove(&DataKey::NextId);
+    });
+
+    // Opening again would reuse id 1 and overwrite the existing incident. It must be refused.
+    open(&env, &client, Severity::Sev1);
+}
+
+#[test]
+fn incident_and_action_item_entries_have_extended_ttl() {
+    let env = Env::default();
+    let (client, admin) = setup(&env);
+    let id = open(&env, &client, Severity::Sev3);
+    let owner = Address::generate(&env);
+    client.add_action_item(&admin, &id, &String::from_str(&env, "Add alert"), &owner);
+
+    env.as_contract(&client.address, || {
+        let incident_ttl = env.storage().persistent().get_ttl(&DataKey::Incident(id));
+        let items_ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::ActionItems(id));
+        assert!(incident_ttl >= shared::TTL_THRESHOLD);
+        assert!(items_ttl >= shared::TTL_THRESHOLD);
+    });
+}
+
+#[test]
+fn incident_records_survive_ledger_advance_past_default_ttl() {
+    let env = Env::default();
+    let (client, admin) = setup(&env);
+    let id = open(&env, &client, Severity::Sev2);
+    let owner = Address::generate(&env);
+    client.add_action_item(&admin, &id, &String::from_str(&env, "Add alert"), &owner);
+
+    // Advance past the default persistent TTL, which is much shorter than the extended one.
+    env.ledger()
+        .with_mut(|li| li.sequence_number += shared::TTL_THRESHOLD);
+
+    assert_eq!(client.get_incident(&id).severity, Severity::Sev2);
+    assert_eq!(client.get_action_items(&id).len(), 1);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #11)")]
+fn root_cause_cannot_be_rewritten_once_closed() {
+    let env = Env::default();
+    let (client, admin) = setup(&env);
+    let id = open(&env, &client, Severity::Sev3);
+    client.update_status(&admin, &id, &Status::Resolved);
+    client.record_postmortem(&admin, &id, &String::from_str(&env, "Pump seal failed"));
+    client.update_status(&admin, &id, &Status::Closed);
+    client.record_postmortem(
+        &admin,
+        &id,
+        &String::from_str(&env, "Rewritten after sign-off"),
+    );
+}
+
+#[test]
+fn postmortem_event_carries_hashes_of_previous_and_new_text() {
+    let env = Env::default();
+    let (client, admin) = setup(&env);
+    let id = open(&env, &client, Severity::Sev3);
+    client.update_status(&admin, &id, &Status::Resolved);
+
+    let first = String::from_str(&env, "Pump seal failed");
+    let second = String::from_str(&env, "Pump seal failed under load");
+    client.record_postmortem(&admin, &id, &first);
+    client.record_postmortem(&admin, &id, &second);
+
+    let events = env.events().all();
+    let last = events.last().unwrap();
+    let data =
+        <(u64, soroban_sdk::BytesN<32>, soroban_sdk::BytesN<32>)>::try_from_val(&env, &last.2)
+            .unwrap();
+    let hash = |s: &String| env.crypto().sha256(&s.clone().to_xdr(&env)).to_bytes();
+    assert_eq!(data, (id, hash(&first), hash(&second)));
+    assert_ne!(data.1, data.2);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #11)")]
+fn action_item_cannot_be_completed_once_incident_closed() {
+    let env = Env::default();
+    let (client, admin) = setup(&env);
+    let id = open(&env, &client, Severity::Sev3);
+    let owner = Address::generate(&env);
+    let item = client.add_action_item(&admin, &id, &String::from_str(&env, "Review"), &owner);
+    client.update_status(&admin, &id, &Status::Resolved);
+    client.update_status(&admin, &id, &Status::Closed);
+    client.complete_action_item(&owner, &id, &item);
+}
+
+#[test]
+fn action_item_state_is_unchanged_when_completion_is_refused() {
+    let env = Env::default();
+    let (client, admin) = setup(&env);
+    let id = open(&env, &client, Severity::Sev3);
+    let owner = Address::generate(&env);
+    let item = client.add_action_item(&admin, &id, &String::from_str(&env, "Review"), &owner);
+    client.update_status(&admin, &id, &Status::Resolved);
+    client.update_status(&admin, &id, &Status::Closed);
+
+    let result = client.try_complete_action_item(&owner, &id, &item);
+    assert!(result.is_err());
+    assert!(!client.get_action_items(&id).get(0).unwrap().completed);
 }
