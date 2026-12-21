@@ -13,7 +13,7 @@
 //! Wire these into an HTTP server (for example the one described in
 //! `terraform/modules/api-server`) to serve mobile clients.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// Errors returned by the mobile API helpers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +24,15 @@ pub enum MobileApiError {
     UnsupportedVersion { requested: u32, supported: Vec<u32> },
     /// The client has exhausted its request budget. Retry after the given seconds.
     RateLimited { retry_after_secs: u64 },
+    /// The limiter already tracks `max_clients` clients and none is idle enough to evict.
+    ClientLimitReached { max_clients: usize },
+    /// The device's push queue already holds `max_per_device` notifications. The new one was not queued.
+    QueueFull {
+        device: String,
+        max_per_device: usize,
+    },
+    /// A notification with this ID is already queued for the device.
+    DuplicateNotification { id: u64 },
 }
 
 /// Parse `v2` or `2` into a major version number.
@@ -49,14 +58,23 @@ pub fn negotiate_version(requested: &str, supported: &[u32]) -> Result<u32, Mobi
     }
 }
 
+/// Default cap on the number of clients a [`RateLimiter`] tracks at once.
+pub const DEFAULT_MAX_CLIENTS: usize = 10_000;
+
 /// Token-bucket rate limiter keyed by client ID.
 ///
 /// Time is passed in explicitly (seconds) so the limiter is deterministic and easy
 /// to test. Token math uses milli-tokens to avoid floating point.
+///
+/// Memory is bounded: a bucket that has been idle for a full refill period is back
+/// at capacity, so it is evicted without changing any client's allowance. New
+/// clients are refused with [`MobileApiError::ClientLimitReached`] when
+/// `max_clients` buckets are tracked and none of them is idle enough to evict.
 #[derive(Debug)]
 pub struct RateLimiter {
     capacity_milli: u64,
     refill_milli_per_sec: u64,
+    max_clients: usize,
     buckets: HashMap<String, Bucket>,
 }
 
@@ -78,15 +96,53 @@ impl RateLimiter {
         Self {
             capacity_milli: capacity as u64 * 1000,
             refill_milli_per_sec: refill_per_sec as u64 * 1000,
+            max_clients: DEFAULT_MAX_CLIENTS,
             buckets: HashMap::new(),
         }
+    }
+
+    /// Set the maximum number of clients tracked at once.
+    ///
+    /// # Panics
+    /// Panics if `max_clients` is zero.
+    pub fn with_max_clients(mut self, max_clients: usize) -> Self {
+        assert!(max_clients > 0, "max_clients must be > 0");
+        self.max_clients = max_clients;
+        self
+    }
+
+    /// Number of clients currently tracked.
+    pub fn tracked_clients(&self) -> usize {
+        self.buckets.len()
+    }
+
+    /// Seconds a bucket must sit idle to be back at full capacity.
+    fn idle_period_secs(&self) -> u64 {
+        self.capacity_milli.div_ceil(self.refill_milli_per_sec)
+    }
+
+    /// Drop every bucket that has been idle for at least a full refill period.
+    fn evict_idle(&mut self, now_secs: u64) {
+        let idle = self.idle_period_secs();
+        self.buckets
+            .retain(|_, b| now_secs.saturating_sub(b.last_secs) < idle);
     }
 
     /// Consume one request token for `client` at time `now_secs`.
     ///
     /// # Errors
     /// Returns [`MobileApiError::RateLimited`] with the seconds until the next token if the bucket is empty.
+    /// Returns [`MobileApiError::ClientLimitReached`] if `client` is new and the limiter is full.
     pub fn check(&mut self, client: &str, now_secs: u64) -> Result<(), MobileApiError> {
+        if !self.buckets.contains_key(client) {
+            self.evict_idle(now_secs);
+            if self.buckets.len() >= self.max_clients {
+                return Err(MobileApiError::ClientLimitReached {
+                    max_clients: self.max_clients,
+                });
+            }
+        }
+
         let cap = self.capacity_milli;
         let refill = self.refill_milli_per_sec;
         let bucket = self.buckets.entry(client.to_string()).or_insert(Bucket {
@@ -189,10 +245,23 @@ pub struct PushNotification {
     pub body: String,
 }
 
-/// Per-device push queue. Bounded: when a device's queue is full, the oldest entry is dropped.
+/// Result of [`PushQueue::ack`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AckReport {
+    /// Number of notifications removed from the queue.
+    pub removed: usize,
+    /// Requested IDs that were not queued for the device, in request order.
+    /// Includes IDs that were already acknowledged.
+    pub unknown: Vec<u64>,
+}
+
+/// Per-device push queue. Bounded: when a device's queue is full, `enqueue` returns
+/// [`MobileApiError::QueueFull`] and the new notification is not queued. Each such
+/// rejection is counted, see [`PushQueue::dropped_count`].
 #[derive(Debug)]
 pub struct PushQueue {
     max_per_device: usize,
+    dropped: u64,
     queues: HashMap<String, VecDeque<PushNotification>>,
 }
 
@@ -203,39 +272,79 @@ impl PushQueue {
         assert!(max_per_device > 0, "max_per_device must be > 0");
         Self {
             max_per_device,
+            dropped: 0,
             queues: HashMap::new(),
         }
     }
 
-    /// Queue a notification for `device`. Returns `false` if a notification with the same ID is already queued.
-    pub fn enqueue(&mut self, device: &str, notification: PushNotification) -> bool {
+    /// Queue a notification for `device`.
+    ///
+    /// # Errors
+    /// - [`MobileApiError::DuplicateNotification`] if a notification with the same ID is already queued.
+    /// - [`MobileApiError::QueueFull`] if the device's queue is at capacity. The notification is not queued
+    ///   and [`PushQueue::dropped_count`] is incremented.
+    pub fn enqueue(
+        &mut self,
+        device: &str,
+        notification: PushNotification,
+    ) -> Result<(), MobileApiError> {
         let queue = self.queues.entry(device.to_string()).or_default();
         if queue.iter().any(|n| n.id == notification.id) {
-            return false;
+            return Err(MobileApiError::DuplicateNotification {
+                id: notification.id,
+            });
         }
-        if queue.len() == self.max_per_device {
-            queue.pop_front();
+        if queue.len() >= self.max_per_device {
+            self.dropped += 1;
+            return Err(MobileApiError::QueueFull {
+                device: device.to_string(),
+                max_per_device: self.max_per_device,
+            });
         }
         queue.push_back(notification);
-        true
+        Ok(())
     }
 
-    /// Notifications still waiting for `device`, oldest first.
-    pub fn pending(&self, device: &str) -> Vec<PushNotification> {
+    /// Total number of notifications rejected because a device queue was full.
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Up to `limit` notifications still waiting for `device`, oldest first.
+    ///
+    /// The limit bounds the response size for devices with a long backlog. Acknowledge
+    /// the delivered IDs and call again to fetch the next page.
+    pub fn pending(&self, device: &str, limit: usize) -> Vec<PushNotification> {
         self.queues
             .get(device)
-            .map(|q| q.iter().cloned().collect())
+            .map(|q| q.iter().take(limit).cloned().collect())
             .unwrap_or_default()
     }
 
-    /// Acknowledge delivered notifications. Returns how many were removed.
-    pub fn ack(&mut self, device: &str, ids: &[u64]) -> usize {
+    /// Acknowledge delivered notifications.
+    ///
+    /// Returns an [`AckReport`] with how many were removed and which requested IDs were
+    /// not queued for `device`. An ID that was already acknowledged is reported as unknown.
+    pub fn ack(&mut self, device: &str, ids: &[u64]) -> AckReport {
+        let requested: HashSet<u64> = ids.iter().copied().collect();
         let Some(queue) = self.queues.get_mut(device) else {
-            return 0;
+            return AckReport {
+                removed: 0,
+                unknown: ids.to_vec(),
+            };
         };
+        let queued: HashSet<u64> = queue.iter().map(|n| n.id).collect();
+        let unknown = ids
+            .iter()
+            .copied()
+            .filter(|id| !queued.contains(id))
+            .collect();
         let before = queue.len();
-        queue.retain(|n| !ids.contains(&n.id));
-        before - queue.len()
+        queue.retain(|n| !requested.contains(&n.id));
+        AckReport {
+            removed: before - queue.len(),
+            unknown,
+        }
     }
 }
 
@@ -320,6 +429,66 @@ mod tests {
     }
 
     #[test]
+    fn rate_limiter_evicts_buckets_idle_for_a_full_refill_period() {
+        // Capacity 2 at 1/s: a bucket is full again after 2 idle seconds.
+        let mut rl = RateLimiter::new(2, 1);
+        assert!(rl.check("a", 0).is_ok());
+        assert_eq!(rl.tracked_clients(), 1);
+
+        // Inserting a new client at t=1 keeps "a" (only 1s idle).
+        assert!(rl.check("b", 1).is_ok());
+        assert_eq!(rl.tracked_clients(), 2);
+
+        // At t=2 "a" has been idle for 2s and is evicted; "b" is still fresh.
+        assert!(rl.check("c", 2).is_ok());
+        assert_eq!(rl.tracked_clients(), 2);
+    }
+
+    #[test]
+    fn rate_limiter_eviction_does_not_change_allowance() {
+        let mut rl = RateLimiter::new(2, 1);
+        assert!(rl.check("a", 0).is_ok());
+        assert!(rl.check("a", 0).is_ok());
+        assert!(rl.check("a", 0).is_err());
+        // Let "a" go idle long enough to be evicted, then come back: it gets a full burst.
+        assert!(rl.check("b", 2).is_ok());
+        assert!(rl.check("a", 2).is_ok());
+        assert!(rl.check("a", 2).is_ok());
+        assert!(rl.check("a", 2).is_err());
+    }
+
+    #[test]
+    fn rate_limiter_rejects_new_clients_when_full_of_active_buckets() {
+        let mut rl = RateLimiter::new(5, 1).with_max_clients(2);
+        assert!(rl.check("a", 0).is_ok());
+        assert!(rl.check("b", 0).is_ok());
+        assert_eq!(
+            rl.check("c", 0),
+            Err(MobileApiError::ClientLimitReached { max_clients: 2 })
+        );
+        // Existing clients are still served at the cap.
+        assert!(rl.check("a", 0).is_ok());
+        assert_eq!(rl.tracked_clients(), 2);
+    }
+
+    #[test]
+    fn rate_limiter_admits_new_client_once_an_idle_bucket_is_evicted() {
+        let mut rl = RateLimiter::new(5, 1).with_max_clients(2);
+        assert!(rl.check("a", 0).is_ok());
+        assert!(rl.check("b", 0).is_ok());
+        assert!(rl.check("c", 0).is_err());
+        // "a" and "b" have been idle for the 5s refill period, so room opens up.
+        assert!(rl.check("c", 5).is_ok());
+        assert_eq!(rl.tracked_clients(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "max_clients must be > 0")]
+    fn rate_limiter_rejects_zero_client_cap() {
+        let _ = RateLimiter::new(1, 1).with_max_clients(0);
+    }
+
+    #[test]
     fn delta_returns_pages_with_cursor() {
         let mut log = ChangeLog::default();
         for id in 1..=5 {
@@ -374,15 +543,110 @@ mod tests {
             kind: "alert".into(),
             body: format!("n{id}"),
         };
-        assert!(q.enqueue("dev", n(1)));
-        assert!(!q.enqueue("dev", n(1)), "duplicate id rejected");
-        assert!(q.enqueue("dev", n(2)));
-        assert!(q.enqueue("dev", n(3)), "oldest dropped when full");
-        let ids: Vec<u64> = q.pending("dev").iter().map(|n| n.id).collect();
-        assert_eq!(ids, vec![2, 3]);
-        assert_eq!(q.ack("dev", &[2]), 1);
-        assert_eq!(q.pending("dev").len(), 1);
-        assert_eq!(q.ack("unknown", &[1]), 0);
+        assert!(q.enqueue("dev", n(1)).is_ok());
+        assert_eq!(
+            q.enqueue("dev", n(1)),
+            Err(MobileApiError::DuplicateNotification { id: 1 })
+        );
+        assert!(q.enqueue("dev", n(2)).is_ok());
+        assert_eq!(
+            q.enqueue("dev", n(3)),
+            Err(MobileApiError::QueueFull {
+                device: "dev".into(),
+                max_per_device: 2
+            }),
+            "new notification rejected when full"
+        );
+        let ids: Vec<u64> = q.pending("dev", 10).iter().map(|n| n.id).collect();
+        assert_eq!(ids, vec![1, 2]);
+        assert_eq!(q.ack("dev", &[2]).removed, 1);
+        assert_eq!(q.pending("dev", 10).len(), 1);
+        assert_eq!(q.ack("unknown", &[1]).removed, 0);
+    }
+
+    #[test]
+    fn push_queue_ack_reports_unknown_ids() {
+        let mut q = PushQueue::new(5);
+        let n = |id| PushNotification {
+            id,
+            kind: "alert".into(),
+            body: String::new(),
+        };
+        q.enqueue("dev", n(1)).unwrap();
+        q.enqueue("dev", n(2)).unwrap();
+
+        // A typo (99) and an ID never queued are reported; the real ID is removed.
+        let report = q.ack("dev", &[1, 99]);
+        assert_eq!(report.removed, 1);
+        assert_eq!(report.unknown, vec![99]);
+
+        // Acknowledging an already-acked ID removes nothing and reports it as unknown.
+        let again = q.ack("dev", &[1, 2]);
+        assert_eq!(again.removed, 1);
+        assert_eq!(again.unknown, vec![1]);
+
+        // A device with no queue reports every requested ID as unknown.
+        let none = q.ack("nobody", &[7, 8]);
+        assert_eq!(
+            none,
+            AckReport {
+                removed: 0,
+                unknown: vec![7, 8]
+            }
+        );
+    }
+
+    #[test]
+    fn push_queue_pending_pages_through_a_large_backlog() {
+        let mut q = PushQueue::new(250);
+        for id in 1..=120 {
+            q.enqueue(
+                "dev",
+                PushNotification {
+                    id,
+                    kind: "alert".into(),
+                    body: String::new(),
+                },
+            )
+            .unwrap();
+        }
+        // A page is capped at the requested limit, oldest first.
+        let first: Vec<u64> = q.pending("dev", 50).iter().map(|n| n.id).collect();
+        assert_eq!(first.len(), 50);
+        assert_eq!(first.first(), Some(&1));
+        assert_eq!(first.last(), Some(&50));
+
+        // Acknowledging a page lets the next call return the following page.
+        q.ack("dev", &first);
+        let second: Vec<u64> = q.pending("dev", 50).iter().map(|n| n.id).collect();
+        assert_eq!(second.first(), Some(&51));
+        assert_eq!(second.len(), 50);
+
+        // A limit larger than the backlog returns everything; zero returns nothing.
+        assert_eq!(q.pending("dev", 1_000).len(), 70);
+        assert!(q.pending("dev", 0).is_empty());
+        assert!(q.pending("unknown", 10).is_empty());
+    }
+
+    #[test]
+    fn push_queue_counts_notifications_rejected_when_full() {
+        let mut q = PushQueue::new(1);
+        let n = |id| PushNotification {
+            id,
+            kind: "alert".into(),
+            body: String::new(),
+        };
+        assert_eq!(q.dropped_count(), 0);
+        assert!(q.enqueue("dev", n(1)).is_ok());
+        assert!(q.enqueue("dev", n(2)).is_err());
+        assert!(q.enqueue("dev", n(3)).is_err());
+        assert_eq!(q.dropped_count(), 2);
+        // Duplicates are not drops.
+        assert!(q.enqueue("dev", n(1)).is_err());
+        assert_eq!(q.dropped_count(), 2);
+        // Other devices have their own capacity.
+        assert!(q.enqueue("other", n(2)).is_ok());
+        assert_eq!(q.dropped_count(), 2);
     }
 
     #[test]
