@@ -301,13 +301,15 @@ Errors returned by the `mobile-api` contract (`contracts/mobile-api`).
 | 8 | `InvalidTopics` | A subscription must have between 1 and `MAX_SUBSCRIPTION_TOPICS` (16) topics. |
 | 9 | `InvalidRateLimitConfig` | Rate-limit settings were outside the allowed bounds. |
 | 10 | `ChangeNotFound` | The sequence number is outside the retained change log. |
-| 11 | `NoSubscription` | `pull_notifications` was called before `subscribe`. |
+| 11 | `NoSubscription` | `pull_notifications` was called before `subscribe`. Also returned by `remove_topics` when the client has no subscription. |
+| 12 | `Paused` | The admin paused the contract. Writes and change reads are refused until `unpause`. Retry later. |
 
 ### Resolution guidance
 
 - **`UnsupportedApiVersion`** – the app is too old to talk to this server. Ship an update.
 - **`RateLimitExceeded`** – back off until the window resets (`get_rate_limit` returns the window length). Batch reads where possible.
 - **`ChangeNotFound`** – the cursor is outside the retained log. Use `sync` and check `full_resync_required` instead of calling `get_change` directly.
+- **`Paused`** – an incident is in progress. Keep local data, stop retrying in a loop, and resume when the app is told the feed is available.
 
 ## ZkPrivacy
 
@@ -395,6 +397,12 @@ The `governance` contract implements voting shares, proposals, quorum-based voti
 | 15 | `AlreadyExecuted` | The proposal has already been executed. |
 | 16 | `InsufficientBudget` | The treasury balance does not cover the funding grant at execution time. |
 | 17 | `TooManyVotes` | The proposal has reached the cap of 500 votes. |
+| 18 | `ProposalLimitReached` | The proposer already has `MAX_ACTIVE_PROPOSALS_PER_ADDRESS` (5) proposals whose voting period has not ended. Proposals whose period has ended are finalized by the proposer's next `create_proposal` and no longer count. |
+| 19 | `UnknownParameter` | The parameter name is not in the governable schema (`FEE_BPS`, `SLASH_BPS`, `HEARTBEAT`). |
+| 20 | `ParameterOutOfRange` | The parameter value is outside the inclusive bounds defined in the schema. |
+| 21 | `ExecutionDelayActive` | `execution_delay_secs` has not elapsed since the proposal was finalized. |
+| 22 | `MintCapExceeded` | `mint_shares` would push the current one-day epoch past its cap. The cap is 10% of supply at the epoch's first mint, with a floor of 1,000 shares. |
+| 23 | `ProposalExpired` | The passed proposal was not executed within `execution_window_secs` after its execution delay ended. The proposal stays `Passed` and can no longer be executed. Create a new proposal to apply the change. |
 
 
 | `InsufficientShares` | Ask an admin to mint shares, or acquire them with `transfer_shares`. Proposals need at least `min_proposal_shares`. |
@@ -415,9 +423,10 @@ The `governance` contract implements voting shares, proposals, quorum-based voti
 | 14 | `InvalidAuthorityValidity` | The authority's validity end is not in the future. |
 | 15 | `HistoryFull` | The authority history has reached `MAX_HISTORY_ENTRIES` (200). |
 | 16 | `InvalidRevocationTime` | A revocation was set to take effect in the future. |
-| 17 | `InvalidSignature` | The attestation's Ed25519 signature does not verify against the authority key. Nothing is stored. |
-| 18 | `RecordValidityMissing` | The stored record validity is missing, usually because instance storage expired. No record is created with the default period in its place. |
-| 19 | `AuthorityNotRevoked` | `reactivate_authority` was called for an authority that is not revoked. Only revoked keys can be reinstated. |
+| 17 | `AuthorityMismatch` | A renewal was signed by a trusted authority other than the one that created the record. Renew with the record's own authority. |
+| 18 | `InvalidSignature` | The attestation's Ed25519 signature does not verify against the authority key. Nothing is stored. |
+| 19 | `RecordValidityMissing` | The stored record validity is missing, usually because instance storage expired. No record is created with the default period in its place. |
+| 20 | `AuthorityNotRevoked` | `reactivate_authority` was called for an authority that is not revoked. Only revoked keys can be reinstated. |
 
 
 - **`AuthorityExpired`** – the TSA key's window has ended. Renew the authority (`renew_authority`) or use a current key.

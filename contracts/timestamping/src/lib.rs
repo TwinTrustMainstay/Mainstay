@@ -86,13 +86,15 @@ pub enum ContractError {
     HistoryFull = 15,
     /// A revocation cannot take effect in the future.
     InvalidRevocationTime = 16,
+    /// A renewal was signed by an authority other than the one that created the record.
+    AuthorityMismatch = 17,
     /// The attestation's Ed25519 signature does not verify against the authority key.
-    InvalidSignature = 17,
+    InvalidSignature = 18,
     /// The stored record validity is missing, for example because instance storage expired.
     /// Records are not given the default validity in its place.
-    RecordValidityMissing = 18,
+    RecordValidityMissing = 19,
     /// Only a revoked authority can be reinstated.
-    AuthorityNotRevoked = 19,
+    AuthorityNotRevoked = 20,
 }
 
 #[contracttype]
@@ -261,7 +263,9 @@ fn in_revoked_window(env: &Env, authority: &Authority, timestamp: u64) -> bool {
         .any(|w| w.from <= timestamp && timestamp < w.until)
 }
 
-/// Checks that `authority` may attest to `timestamp` at ledger time `now`.
+/// Checks that `authority` may attest to, or renew a record to, `timestamp` at ledger time `now`.
+/// Both creation and renewal use the revocation window, so a revoked authority cannot
+/// extend a record into the period it was revoked for.
 fn check_authority_window(
     env: &Env,
     authority: &Authority,
@@ -271,6 +275,10 @@ fn check_authority_window(
     if in_revoked_window(env, authority, timestamp) {
         return Err(ContractError::AuthorityRevoked);
     }
+    check_time_window(authority, timestamp, now)
+}
+
+fn check_time_window(authority: &Authority, timestamp: u64, now: u64) -> Result<(), ContractError> {
     if timestamp > authority.valid_until {
         return Err(ContractError::AuthorityExpired);
     }
@@ -532,8 +540,11 @@ impl Timestamping {
         Ok(())
     }
 
-    /// Extends a record with a later TSA attestation. The record must not have
-    /// expired. The new time must be later than `last_timestamp`.
+    /// Extends a record with a later attestation from the authority that created
+    /// it. The record must not have expired, and the new time must be later than
+    /// `last_timestamp`. A renewal signed by any other authority is rejected with
+    /// `AuthorityMismatch`. If that authority has been revoked, the renewal time
+    /// must be before `revoked_at`.
     pub fn renew_timestamp(
         env: Env,
         record_id: u64,
@@ -547,6 +558,9 @@ impl Timestamping {
             .persistent()
             .get(&record_key)
             .ok_or(ContractError::RecordNotFound)?;
+        if authority != record.authority {
+            return Err(ContractError::AuthorityMismatch);
+        }
         let now = env.ledger().timestamp();
         if now >= record.expires_at {
             return Err(ContractError::RecordExpired);
