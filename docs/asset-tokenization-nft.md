@@ -10,10 +10,22 @@ Tracking issue: #1736. Contract: `contracts/asset-nft`.
   returns the owner for any tokenized asset.
 - **Metadata sync.** `sync_metadata` (admin only) refreshes the URI, collateral score and
   maintenance count from the asset registry. `synced_at` records the last sync.
+- **Staleness.** Synced metadata older than the maximum sync age (default 30 days, set with
+  `set_max_sync_age`; `0` disables the check) is flagged `stale` by `get_token`, and `buy` refuses
+  to sell the NFT until the admin re-syncs it.
 - **Listings.** The owner lists an NFT at a price in the payment token. `cancel_listing` removes
   it. A listed NFT cannot be transferred until delisted, so a sale can't race a transfer.
+  An NFT holds at most one listing: a second `list_for_sale` fails with `AlreadyListed` (error
+  #17) and leaves the existing price unchanged. To change the price, cancel and relist (issue
+  #2139).
 - **Sales.** `buy` pays the seller and transfers the NFT in one call. Owners cannot buy their own
   listing.
+- **Royalties (issues #2137, #2138).** The creator (original minter) earns a royalty on resales,
+  not on their own sales. The rate is set by `set_royalty_bps` and copied into each token at
+  mint, so a later rate change does not affect tokens already minted. The royalty is
+  `price * royalty_bps / 10_000`, rounded **up** to the next payment-token unit. A royalty-bearing
+  resale therefore never pays the creator zero, and the royalty never exceeds the price. For
+  example, 10% of 5 is 1, and 10% of 15 is 2. The seller receives the price minus the royalty.
 - **Liens (issue #1972).** Each NFT maps to exactly one registry asset (`AssetToken::asset_id`,
   the same id as `get_token_for_asset`). `list_for_sale`, `buy` and `transfer` call the asset
   registry's read-only `is_asset_locked` and fail with `AssetLocked` (error #12) while the asset
