@@ -5,7 +5,9 @@
 //! * **Voting shares**: the admin bootstraps holders with shares. Holders can
 //!   transfer them. Voting weight equals the voter's share balance.
 //! * **Proposals**: any holder with at least `min_proposal_shares` can propose a
-//!   parameter change or a treasury funding grant.
+//!   parameter change or a treasury funding grant. The minimum is measured on the
+//!   holder's balance at the start of the current ledger, so shares borrowed and
+//!   returned within one ledger do not qualify (issue #2113).
 //! * **Voting**: one vote per holder per proposal. Vote weight is the holder's
 //!   balance *at proposal creation*, the same point the quorum base is taken, so
 //!   shares received after a proposal is created carry no weight on it (issue
@@ -34,12 +36,20 @@ pub const MAX_VOTES_PER_PROPOSAL: u32 = 500;
 /// Maximum proposal title length in bytes.
 pub const MAX_TITLE_LEN: u32 = 128;
 /// Maximum proposals an address may have open for voting at once. A slot frees
-/// when the proposal is finalized. Bounds spam in persistent storage (issue #1952).
+/// when the proposal is finalized, either by `finalize_proposal` or by the
+/// proposer's next `create_proposal` once the voting period has ended (issue #2112).
+/// Bounds spam in persistent storage (issue #1952).
 pub const MAX_ACTIVE_PROPOSALS_PER_ADDRESS: u32 = 5;
 const BPS: u64 = 10_000;
 /// Smallest vote weight, in basis points of total shares at proposal creation, that may
 /// vote. Holders below it cannot take one of the `MAX_VOTES_PER_PROPOSAL` slots (issue #2110).
 pub const MIN_VOTE_WEIGHT_BPS: u64 = 1;
+/// Length of a share-minting epoch, in seconds (one day).
+pub const MINT_EPOCH_SECS: u64 = 86_400;
+/// Share minting per epoch is capped at this many bps of the supply at the start of the epoch.
+pub const MINT_EPOCH_CAP_BPS: u64 = 1_000;
+/// Floor on the per-epoch mint cap, so an empty registry can still be bootstrapped.
+pub const MINT_EPOCH_MIN_CAP: u64 = 1_000;
 
 /// Schema of governable platform parameters: `(name, min, max)`, inclusive bounds.
 /// Only these names can be set by a parameter proposal. All values are `u64`.
@@ -112,8 +122,12 @@ pub enum ContractError {
     ExecutionDelayActive = 21,
     /// Proposer already has `MAX_ACTIVE_PROPOSALS_PER_ADDRESS` open proposals.
     ProposalLimitReached = 18,
+    /// Minting would exceed the share-minting cap for the current epoch.
+    MintCapExceeded = 22,
+    /// The execution window after the delay has closed. The proposal can no longer be executed.
+    ProposalExpired = 23,
     /// Vote weight is below `MIN_VOTE_WEIGHT_BPS` of total shares at proposal creation.
-    VoteWeightTooLow = 22,
+    VoteWeightTooLow = 24,
 }
 
 /// Rejects governance settings that are out of range. Shared by `initialize`,
@@ -124,6 +138,7 @@ fn validate_config(env: &Env, config: &GovernanceConfig) {
         || config.quorum_bps as u64 > BPS
         || config.approval_threshold_bps == 0
         || config.approval_threshold_bps as u64 > BPS
+        || config.execution_window_secs == 0
     {
         panic_with_error!(env, ContractError::InvalidConfig);
     }
@@ -143,6 +158,10 @@ pub struct GovernanceConfig {
     /// Seconds between a proposal being finalized as `Passed` and when it may be
     /// executed. `0` disables the delay. Gives holders a window to react.
     pub execution_delay_secs: u64,
+    /// Seconds, counted from the end of the execution delay, during which a passed
+    /// proposal can still be executed. After that it expires and fails with
+    /// `ProposalExpired`. Must be non-zero (1..).
+    pub execution_window_secs: u64,
 }
 
 #[contracttype]
@@ -222,10 +241,15 @@ enum DataKey {
     LatestSnapshot,
     /// Ledger timestamp until which the holder's shares are locked by a vote.
     LockedUntil(Address),
+    /// `(ledger_sequence, balance)`: the holder's balance before its first share
+    /// change in that ledger. Used for proposer eligibility (issue #2113).
+    LedgerStartBalance(Address),
     Treasury,
+    /// `(epoch, minted_in_epoch, cap)` for admin share minting (issue #2114).
+    MintEpoch,
     NextProposalId,
     Proposal(u64),
-    /// Number of the holder's proposals that have not yet been finalized.
+    /// Ids of the holder's proposals that have not yet been finalized.
     ActiveProposals(Address),
     Votes(u64),
     Voted(u64, Address),
@@ -271,6 +295,12 @@ fn balance_of(env: &Env, holder: &Address) -> u64 {
         .persistent()
         .get(&DataKey::Shares(holder.clone()))
         .unwrap_or(0)
+}
+
+/// Mint allowance for an epoch that starts with `supply` shares in circulation.
+fn mint_cap_for_supply(supply: u64) -> u64 {
+    let proportional = (supply as u128 * MINT_EPOCH_CAP_BPS as u128 / BPS as u128) as u64;
+    proportional.max(MINT_EPOCH_MIN_CAP)
 }
 
 /// Advances the share-change sequence and returns the new value.
@@ -340,7 +370,37 @@ fn balance_at(env: &Env, holder: &Address, snapshot_seq: u64) -> u64 {
     0
 }
 
+/// The holder's balance at the start of the current ledger. A share change made
+/// earlier in the same ledger does not alter this value, so shares borrowed and
+/// returned within one ledger never count toward proposer eligibility.
+fn ledger_start_balance(env: &Env, holder: &Address) -> u64 {
+    let current = env.ledger().sequence();
+    match env
+        .storage()
+        .persistent()
+        .get::<_, (u32, u64)>(&DataKey::LedgerStartBalance(holder.clone()))
+    {
+        Some((ledger, balance)) if ledger == current => balance,
+        _ => balance_of(env, holder),
+    }
+}
+
 fn set_balance(env: &Env, holder: &Address, amount: u64) {
+    let current = env.ledger().sequence();
+    let start_key = DataKey::LedgerStartBalance(holder.clone());
+    let recorded_ledger = env
+        .storage()
+        .persistent()
+        .get::<_, (u32, u64)>(&start_key)
+        .map(|(ledger, _)| ledger);
+    if recorded_ledger != Some(current) {
+        env.storage()
+            .persistent()
+            .set(&start_key, &(current, balance_of(env, holder)));
+        env.storage()
+            .persistent()
+            .extend_ttl(&start_key, shared::TTL_THRESHOLD, shared::TTL_TARGET);
+    }
     let seq = next_share_seq(env);
     record_checkpoint(env, holder, balance_of(env, holder), seq);
     let key = DataKey::Shares(holder.clone());
@@ -352,6 +412,43 @@ fn set_balance(env: &Env, holder: &Address, amount: u64) {
             .persistent()
             .extend_ttl(&key, shared::TTL_THRESHOLD, shared::TTL_TARGET);
     }
+}
+
+/// Ids of a proposer's proposals that have not yet been finalized.
+fn load_open_proposals(env: &Env, proposer: &Address) -> Vec<u64> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::ActiveProposals(proposer.clone()))
+        .unwrap_or_else(|| Vec::new(env))
+}
+
+fn store_open_proposals(env: &Env, proposer: &Address, open: &Vec<u64>) {
+    let key = DataKey::ActiveProposals(proposer.clone());
+    if open.is_empty() {
+        env.storage().persistent().remove(&key);
+    } else {
+        env.storage().persistent().set(&key, open);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, shared::TTL_THRESHOLD, shared::TTL_TARGET);
+    }
+}
+
+/// Records the outcome of a proposal whose voting period has ended and emits the
+/// finalize event. The caller updates the proposer's open-proposal list.
+fn finalize_outcome(env: &Env, proposal: &mut Proposal, config: &GovernanceConfig) -> ProposalStatus {
+    proposal.status = outcome(
+        proposal.votes_for,
+        proposal.votes_against,
+        proposal.total_shares_snapshot,
+        config.quorum_bps,
+        config.approval_threshold_bps,
+    );
+    proposal.finalized_at = env.ledger().timestamp();
+    store_proposal(env, proposal);
+    env.events()
+        .publish((FINALIZE_TOPIC, proposal.id), (proposal.status,));
+    proposal.status
 }
 
 fn total_shares(env: &Env) -> u64 {
@@ -432,20 +529,46 @@ impl Governance {
 
     /// Admin-only: issue voting shares to a holder (bootstrapping or grants).
     ///
+    /// Minting is capped per epoch of [`MINT_EPOCH_SECS`]. The cap is
+    /// [`MINT_EPOCH_CAP_BPS`] of the supply when the epoch's first mint happens,
+    /// and at least [`MINT_EPOCH_MIN_CAP`]. The `GOV_MINT` event carries
+    /// `(admin, amount, new_total)`.
+    ///
     /// # Panics
     /// - [`ContractError::UnauthorizedAdmin`] if `admin` is not the stored admin
     /// - [`ContractError::InvalidAmount`] if `amount` is zero
+    /// - [`ContractError::MintCapExceeded`] if the epoch's remaining mint allowance is below `amount`
     pub fn mint_shares(env: Env, admin: Address, holder: Address, amount: u64) {
         require_admin_auth(&env, &admin);
         bump_instance(&env);
         if amount == 0 {
             panic_with_error!(&env, ContractError::InvalidAmount);
         }
-        set_balance(&env, &holder, balance_of(&env, &holder) + amount);
+        let supply = total_shares(&env);
+        let epoch = env.ledger().timestamp() / MINT_EPOCH_SECS;
+        let (minted_so_far, cap) = match env
+            .storage()
+            .instance()
+            .get::<_, (u64, u64, u64)>(&DataKey::MintEpoch)
+        {
+            Some((stored_epoch, minted, cap)) if stored_epoch == epoch => (minted, cap),
+            _ => (0, mint_cap_for_supply(supply)),
+        };
+        let minted = minted_so_far
+            .checked_add(amount)
+            .filter(|total| *total <= cap)
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::MintCapExceeded));
         env.storage()
             .instance()
-            .set(&DataKey::TotalShares, &(total_shares(&env) + amount));
-        env.events().publish((MINT_TOPIC, holder), (admin, amount));
+            .set(&DataKey::MintEpoch, &(epoch, minted, cap));
+
+        set_balance(&env, &holder, balance_of(&env, &holder) + amount);
+        let new_total = supply + amount;
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalShares, &new_total);
+        env.events()
+            .publish((MINT_TOPIC, holder), (admin, amount, new_total));
     }
 
     /// Transfer voting shares. Shares locked by an active vote cannot be transferred.
@@ -484,7 +607,8 @@ impl Governance {
     /// The new proposal id.
     ///
     /// # Panics
-    /// - [`ContractError::InsufficientShares`] if the proposer is below the minimum (or holds none)
+    /// - [`ContractError::InsufficientShares`] if the proposer is below the minimum (or holds none).
+    ///   The minimum is checked against the proposer's balance at the start of the current ledger.
     /// - [`ContractError::InvalidProposal`] if the title is empty or longer than [`MAX_TITLE_LEN`],
     ///   or a funding amount is zero
     /// - [`ContractError::InvalidConfig`] if a `Config` proposal carries an out-of-range setting
@@ -496,7 +620,9 @@ impl Governance {
         proposer.require_auth();
         bump_instance(&env);
         let config = load_config(&env);
-        let power = balance_of(&env, &proposer);
+        // Eligibility uses the balance at the start of this ledger, not the live
+        // balance, so shares borrowed and returned in the same ledger do not count (#2113).
+        let power = ledger_start_balance(&env, &proposer);
         if power == 0 || power < config.min_proposal_shares {
             panic_with_error!(&env, ContractError::InsufficientShares);
         }
@@ -511,17 +637,21 @@ impl Governance {
             ProposalKind::Parameter(name, value) => validate_parameter(&env, name, *value),
             _ => {}
         }
-        let active_key = DataKey::ActiveProposals(proposer.clone());
-        let active: u32 = env.storage().persistent().get(&active_key).unwrap_or(0);
-        if active >= MAX_ACTIVE_PROPOSALS_PER_ADDRESS {
+        // Finalize the proposer's proposals whose voting period has ended, so their
+        // slots are freed before the cap is checked (issue #2112).
+        let now = env.ledger().timestamp();
+        let mut still_open: Vec<u64> = Vec::new(&env);
+        for open_id in load_open_proposals(&env, &proposer).iter() {
+            let mut open_proposal = load_proposal(&env, open_id);
+            if now >= open_proposal.voting_ends_at {
+                finalize_outcome(&env, &mut open_proposal, &config);
+            } else {
+                still_open.push_back(open_id);
+            }
+        }
+        if still_open.len() >= MAX_ACTIVE_PROPOSALS_PER_ADDRESS {
             panic_with_error!(&env, ContractError::ProposalLimitReached);
         }
-        env.storage().persistent().set(&active_key, &(active + 1));
-        env.storage().persistent().extend_ttl(
-            &active_key,
-            shared::TTL_THRESHOLD,
-            shared::TTL_TARGET,
-        );
 
         let id: u64 = env
             .storage()
@@ -532,7 +662,8 @@ impl Governance {
             .instance()
             .set(&DataKey::NextProposalId, &(id + 1));
 
-        let now = env.ledger().timestamp();
+        still_open.push_back(id);
+        store_open_proposals(&env, &proposer, &still_open);
         let snapshot_seq: u64 = env
             .storage()
             .instance()
@@ -660,23 +791,16 @@ impl Governance {
             panic_with_error!(&env, ContractError::VotingStillOpen);
         }
         let config = load_config(&env);
-        proposal.status = outcome(
-            proposal.votes_for,
-            proposal.votes_against,
-            proposal.total_shares_snapshot,
-            config.quorum_bps,
-            config.approval_threshold_bps,
-        );
-        proposal.finalized_at = env.ledger().timestamp();
-        store_proposal(&env, &proposal);
-        let active_key = DataKey::ActiveProposals(proposal.proposer.clone());
-        let active: u32 = env.storage().persistent().get(&active_key).unwrap_or(0);
-        env.storage()
-            .persistent()
-            .set(&active_key, &active.saturating_sub(1));
-        env.events()
-            .publish((FINALIZE_TOPIC, proposal_id), (proposal.status,));
-        proposal.status
+        let status = finalize_outcome(&env, &mut proposal, &config);
+        let proposer = proposal.proposer.clone();
+        let mut remaining: Vec<u64> = Vec::new(&env);
+        for open_id in load_open_proposals(&env, &proposer).iter() {
+            if open_id != proposal_id {
+                remaining.push_back(open_id);
+            }
+        }
+        store_open_proposals(&env, &proposer, &remaining);
+        status
     }
 
     /// Apply a passed proposal. Callable by anyone, once.
@@ -686,6 +810,7 @@ impl Governance {
     /// - [`ContractError::AlreadyExecuted`] if already executed
     /// - [`ContractError::ProposalNotPassed`] if the proposal has not passed
     /// - [`ContractError::ExecutionDelayActive`] if `execution_delay_secs` has not elapsed since finalization
+    /// - [`ContractError::ProposalExpired`] if `execution_window_secs` has elapsed after the delay
     /// - [`ContractError::InsufficientBudget`] if a funding grant exceeds the treasury balance
     /// - [`ContractError::UnknownParameter`] / [`ContractError::ParameterOutOfRange`] if a
     ///   parameter change fails schema validation (re-checked at execution)
@@ -705,8 +830,13 @@ impl Governance {
         let earliest = proposal
             .finalized_at
             .saturating_add(config.execution_delay_secs);
-        if env.ledger().timestamp() < earliest {
+        let now = env.ledger().timestamp();
+        if now < earliest {
             panic_with_error!(&env, ContractError::ExecutionDelayActive);
+        }
+        let expires_at = earliest.saturating_add(config.execution_window_secs);
+        if now >= expires_at {
+            panic_with_error!(&env, ContractError::ProposalExpired);
         }
         match proposal.kind.clone() {
             ProposalKind::Config(new_config) => {
