@@ -851,3 +851,127 @@ fn relisting_after_cancel_is_allowed() {
     ctx.client.list_for_sale(&alice, &token_id, &900);
     assert_eq!(ctx.client.get_listing(&token_id).unwrap().price, 900);
 }
+
+#[test]
+fn cleanup_emits_event_per_removed_listing() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let seller = Address::generate(&env);
+    env.ledger().set_timestamp(100);
+    let token_id = ctx.client.mint(&ctx.admin, &8, &seller, &uri(&env));
+    ctx.client
+        .list_for_sale_with_expiry(&seller, &token_id, &500, &200);
+
+    env.ledger().set_timestamp(300);
+    ctx.client
+        .cleanup_expired_listings(&soroban_sdk::vec![&env, token_id]);
+
+    assert_eq!(last_event_topic(&env), symbol_short!("nft_expd"));
+}
+
+#[test]
+fn cleanup_removes_only_expired_listings() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let seller = Address::generate(&env);
+    env.ledger().set_timestamp(100);
+    let expired = ctx.client.mint(&ctx.admin, &8, &seller, &uri(&env));
+    let active = ctx.client.mint(&ctx.admin, &9, &seller, &uri(&env));
+    let forever = ctx.client.mint(&ctx.admin, &10, &seller, &uri(&env));
+    ctx.client
+        .list_for_sale_with_expiry(&seller, &expired, &500, &200);
+    ctx.client
+        .list_for_sale_with_expiry(&seller, &active, &500, &900);
+    ctx.client.list_for_sale(&seller, &forever, &500);
+
+    env.ledger().set_timestamp(300);
+    let removed = ctx
+        .client
+        .cleanup_expired_listings(&soroban_sdk::vec![&env, expired, active, forever]);
+
+    assert_eq!(removed, 1);
+    assert_eq!(ctx.client.get_listing(&expired), None);
+    assert!(ctx.client.get_listing(&active).is_some());
+    assert!(ctx.client.get_listing(&forever).is_some());
+}
+
+fn expired_listing_cannot_be_bought() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let seller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    ctx.payment_minter.mint(&buyer, &1_000);
+    env.ledger().set_timestamp(100);
+    let token_id = ctx.client.mint(&ctx.admin, &8, &seller, &uri(&env));
+
+    ctx.client
+        .list_for_sale_with_expiry(&seller, &token_id, &500, &200);
+    // Expiry is inclusive: at `expires_at` the listing is already closed.
+    env.ledger().set_timestamp(200);
+    ctx.client.buy(&buyer, &token_id);
+}
+
+#[test]
+fn expired_listing_does_not_block_transfer() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let seller = Address::generate(&env);
+    let new_owner = Address::generate(&env);
+    env.ledger().set_timestamp(100);
+    let token_id = ctx.client.mint(&ctx.admin, &8, &seller, &uri(&env));
+    ctx.client
+        .list_for_sale_with_expiry(&seller, &token_id, &500, &200);
+
+    env.ledger().set_timestamp(300);
+    ctx.client.transfer(&seller, &new_owner, &token_id);
+
+    assert_eq!(ctx.client.get_listing(&token_id), None);
+    assert_eq!(ctx.client.get_asset_owner(&8), Some(new_owner));
+}
+
+fn expiry_not_in_the_future_is_rejected() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let seller = Address::generate(&env);
+    env.ledger().set_timestamp(100);
+    let token_id = ctx.client.mint(&ctx.admin, &8, &seller, &uri(&env));
+
+    ctx.client
+        .list_for_sale_with_expiry(&seller, &token_id, &500, &100);
+}
+
+#[test]
+fn listing_can_be_bought_before_expiry() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let seller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    ctx.payment_minter.mint(&buyer, &1_000);
+    env.ledger().set_timestamp(100);
+    let token_id = ctx.client.mint(&ctx.admin, &8, &seller, &uri(&env));
+
+    ctx.client
+        .list_for_sale_with_expiry(&seller, &token_id, &500, &200);
+    env.ledger().set_timestamp(199);
+    ctx.client.buy(&buyer, &token_id);
+
+    assert_eq!(ctx.client.get_asset_owner(&8), Some(buyer));
+}
+
+#[test]
+fn unexpiring_listing_still_blocks_transfer_after_expiry_time() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let seller = Address::generate(&env);
+    let new_owner = Address::generate(&env);
+    env.ledger().set_timestamp(100);
+    let token_id = ctx.client.mint(&ctx.admin, &8, &seller, &uri(&env));
+    ctx.client.list_for_sale(&seller, &token_id, &500);
+
+    env.ledger().set_timestamp(10_000);
+    assert!(ctx.client.get_listing(&token_id).is_some());
+    assert!(ctx
+        .client
+        .try_transfer(&seller, &new_owner, &token_id)
+        .is_err());
+}

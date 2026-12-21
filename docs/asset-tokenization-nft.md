@@ -20,6 +20,14 @@ Tracking issue: #1736. Contract: `contracts/asset-nft`.
   #2139).
 - **Sales.** `buy` pays the seller and transfers the NFT in one call. Owners cannot buy their own
   listing.
+- **Listing expiry (issue #2140).** `list_for_sale` creates a listing that never expires.
+  `list_for_sale_with_expiry` sets `Listing::expires_at` to a ledger timestamp that must be in the
+  future (`InvalidExpiry`, #20). A listing is closed once the ledger time reaches `expires_at`:
+  `buy` then fails with `ListingExpired` (#19), while `transfer` treats it as inactive and clears
+  it. `cleanup_expired_listings(token_ids)` removes the expired listings among the given ids, is
+  callable by anyone, and returns how many it removed (`nft_expd` event per removal). It does not
+  touch active listings. `get_listing` still returns a stored listing until it is cleaned up, so
+  check `expires_at` before relying on it.
 - **Royalties (issues #2137, #2138).** The creator (original minter) earns a royalty on resales,
   not on their own sales. The rate is set by `set_royalty_bps` and copied into each token at
   mint, so a later rate change does not affect tokens already minted. The royalty is
@@ -39,8 +47,8 @@ Tracking issue: #1736. Contract: `contracts/asset-nft`.
 ## Operational notes
 
 - **Pause.** The admin can `pause` the contract (`unpause` lifts it). While paused, `mint`,
-  `transfer`, `sync_metadata`, `list_for_sale`, `cancel_listing` and `buy` fail with
-  `Paused` (error #11). Read-only calls keep working (issue #1973).
+  `transfer`, `sync_metadata`, `list_for_sale`, `list_for_sale_with_expiry`, `cancel_listing`,
+  `cleanup_expired_listings` and `buy` fail with `Paused` (error #13). Read-only calls keep working (issue #1973).
 - Mint only after the asset is registered and verified in `asset-registry`. Minting is the
   point where the on-chain asset owner is fixed.
 - Keep the admin key aligned with the asset registry admin. Metadata sync trusts the admin.

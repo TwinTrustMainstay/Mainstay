@@ -35,6 +35,9 @@ path = "../contracts/timestamping"
 [dependencies.marketplace]
 path = "../contracts/marketplace"
 
+[dependencies.asset-nft]
+path = "../contracts/asset-nft"
+
 [dependencies.mobile-api]
 path = "../sdk/mobile-api"
 
@@ -68,6 +71,13 @@ bench = false
 [[bin]]
 name = "insurance_pool_share_premium_fuzz"
 path = "fuzz_targets/insurance_pool_share_premium_fuzz.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "asset_nft_fuzz"
+path = "fuzz_targets/asset_nft_fuzz.rs"
 test = false
 doc = false
 bench = false
