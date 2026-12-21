@@ -74,6 +74,8 @@ pub enum ContractError {
     NoSubscription = 11,
     /// The contract is paused by the admin. Writes and change reads are refused.
     Paused = 12,
+    /// The client was suspended or deregistered by the admin and may not use the API.
+    ClientSuspended = 13,
 }
 
 impl From<SharedContractError> for ContractError {
@@ -158,6 +160,9 @@ pub struct RateWindow {
     pub window_start: u64,
     /// Requests counted in the current window.
     pub count: u32,
+    /// Config epoch the window was counted under. A window from an older epoch
+    /// is stale, so a new `set_rate_limit` takes effect immediately.
+    pub epoch: u64,
     /// Requests counted in the window immediately before `window_start`.
     pub prev_count: u32,
 }
@@ -167,12 +172,15 @@ pub struct RateWindow {
 enum DataKey {
     Admin,
     RateLimit,
+    RateEpoch,
     LatestSeq,
     FirstSeq,
     Change(u64),
     Client(Address),
     Subscription(Address),
     Window(Address),
+    /// Set to `true` while a client is suspended, or after it was deregistered.
+    Suspended(Address),
     /// Latest change record for an asset. Kept after the change log is pruned,
     /// so a snapshot does not depend on the retained history.
     AssetState(u64),
@@ -236,6 +244,13 @@ fn rate_limit_config(env: &Env) -> RateLimitConfig {
         })
 }
 
+fn rate_epoch(env: &Env) -> u64 {
+    env.storage()
+        .instance()
+        .get(&DataKey::RateEpoch)
+        .unwrap_or(0)
+}
+
 fn require_admin(env: &Env, admin: &Address) -> Result<(), ContractError> {
     let stored: Address = env
         .storage()
@@ -256,6 +271,22 @@ fn require_registered(env: &Env, client: &Address) -> Result<ClientInfo, Contrac
     Ok(info)
 }
 
+fn is_suspended(env: &Env, client: &Address) -> bool {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Suspended(client.clone()))
+        .unwrap_or(false)
+}
+
+/// A registered client that is not suspended. Client-facing calls use this.
+fn require_active(env: &Env, client: &Address) -> Result<ClientInfo, ContractError> {
+    let info = require_registered(env, client)?;
+    if is_suspended(env, client) {
+        return Err(ContractError::ClientSuspended);
+    }
+    Ok(info)
+}
+
 /// Counts one request against the client's sliding window. Fails once the
 /// estimated request count reaches the budget.
 ///
@@ -270,16 +301,25 @@ fn consume_rate_limit(env: &Env, client: &Address) -> Result<(), ContractError> 
     let cfg = rate_limit_config(env);
     let now = env.ledger().timestamp();
     let current_start = now - now % cfg.window_secs;
+    let epoch = rate_epoch(env);
     let key = DataKey::Window(client.clone());
-    let mut window: RateWindow =
-        env.storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or(RateWindow {
-                window_start: current_start,
-                count: 0,
-                prev_count: 0,
-            });
+    let mut window: RateWindow = env.storage().persistent().get(&key).unwrap_or(RateWindow {
+        window_start: current_start,
+        count: 0,
+        prev_count: 0,
+        epoch,
+    });
+
+    // A window counted under an older config epoch is discarded, so tightening the
+    // limit takes effect immediately and cannot strand a client.
+    if window.epoch != epoch {
+        window = RateWindow {
+            window_start: current_start,
+            count: 0,
+            prev_count: 0,
+            epoch,
+        };
+    }
 
     // Roll forward when `now` is in a later window. Only the window directly
     // before the current one still counts; anything older has no weight.
@@ -343,6 +383,12 @@ fn read_page(
             latest_seq: latest,
             full_resync_required: true,
         });
+    }
+
+    // A cursor past the head refers to a change that does not exist yet. Echoing
+    // it back as `next_seq` would report a position beyond `latest_seq`.
+    if since_seq > latest {
+        return Err(ContractError::ChangeNotFound);
     }
 
     let mut cursor = since_seq;
@@ -429,6 +475,10 @@ impl MobileApi {
     ) -> Result<u32, ContractError> {
         client.require_auth();
         ensure_not_paused(&env)?;
+        // Suspension and deregistration are admin decisions. Re-registering must not undo them.
+        if is_suspended(&env, &client) {
+            return Err(ContractError::ClientSuspended);
+        }
         if api_version < MIN_API_VERSION {
             return Err(ContractError::UnsupportedApiVersion);
         }
@@ -453,7 +503,63 @@ impl MobileApi {
         env.storage().persistent().get(&DataKey::Client(client))
     }
 
+    /// Removes a client's registration, subscription and rate window. Admin only.
+    ///
+    /// The client is also blocked from registering again until the admin
+    /// lifts the block with `suspend_client(admin, client, false)`. Without
+    /// that block, a lost device could re-register itself.
+    pub fn deregister_client(env: Env, admin: Address, client: Address) -> Result<(), ContractError> {
+        require_admin(&env, &admin)?;
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Client(client.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Subscription(client.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Window(client.clone()));
+        let key = DataKey::Suspended(client.clone());
+        env.storage().persistent().set(&key, &true);
+        extend_persistent_ttl(&env, key);
+        env.events()
+            .publish((soroban_sdk::symbol_short!("CLI_DEREG"), client), ());
+        Ok(())
+    }
+
+    /// Suspends (`suspended = true`) or reinstates (`false`) a client. Admin only.
+    ///
+    /// A suspended client gets `ClientSuspended` from every client call, including
+    /// `sync` and `pull_notifications`. Its registration and subscription are kept,
+    /// so reinstating it restores access without re-onboarding.
+    pub fn suspend_client(
+        env: Env,
+        admin: Address,
+        client: Address,
+        suspended: bool,
+    ) -> Result<(), ContractError> {
+        require_admin(&env, &admin)?;
+        let key = DataKey::Suspended(client.clone());
+        if suspended {
+            env.storage().persistent().set(&key, &true);
+            extend_persistent_ttl(&env, key);
+        } else {
+            env.storage().persistent().remove(&key);
+        }
+        env.events()
+            .publish((soroban_sdk::symbol_short!("CLI_SUSP"), client), suspended);
+        Ok(())
+    }
+
+    /// Whether the client is currently suspended or deregistered.
+    pub fn is_client_suspended(env: Env, client: Address) -> bool {
+        is_suspended(&env, &client)
+    }
+
     /// Sets the per-client request budget. Admin only.
+    ///
+    /// Every client's current window restarts under the new settings, so a
+    /// tightened limit applies at once rather than after the old window expires.
     pub fn set_rate_limit(
         env: Env,
         admin: Address,
@@ -476,6 +582,10 @@ impl MobileApi {
                 window_secs,
             },
         );
+        // Bumping the epoch invalidates every client's current window.
+        env.storage()
+            .instance()
+            .set(&DataKey::RateEpoch, &(rate_epoch(&env) + 1));
         // Audit trail: reconstructs the limit history from events alone.
         env.events().publish(
             (soroban_sdk::symbol_short!("RATE_SET"),),
@@ -577,8 +687,16 @@ impl MobileApi {
         Ok(seq)
     }
 
-    pub fn get_latest_seq(env: Env) -> u64 {
-        latest_seq(&env)
+    /// Returns the newest sequence number. Registered clients only.
+    ///
+    /// The head is the total number of changes ever published, which reveals
+    /// platform activity to outsiders, so the call requires a registered client
+    /// and counts against its rate limit.
+    pub fn get_latest_seq(env: Env, client: Address) -> Result<u64, ContractError> {
+        client.require_auth();
+        require_active(&env, &client)?;
+        consume_rate_limit(&env, &client)?;
+        Ok(latest_seq(&env))
     }
 
     /// Returns one retained change record.
@@ -602,7 +720,7 @@ impl MobileApi {
     ) -> Result<SyncPage, ContractError> {
         client.require_auth();
         ensure_not_paused(&env)?;
-        require_registered(&env, &client)?;
+        require_active(&env, &client)?;
         // Validate before charging, so a malformed request does not use up quota (issue #2147).
         validate_limit(limit)?;
         consume_rate_limit(&env, &client)?;
@@ -613,7 +731,7 @@ impl MobileApi {
     pub fn subscribe(env: Env, client: Address, topics: Vec<Symbol>) -> Result<(), ContractError> {
         client.require_auth();
         ensure_not_paused(&env)?;
-        require_registered(&env, &client)?;
+        require_active(&env, &client)?;
         // Validate before charging, so a malformed request does not use up quota (issue #2147).
         if topics.is_empty() || topics.len() > MAX_SUBSCRIPTION_TOPICS {
             return Err(ContractError::InvalidTopics);
@@ -645,7 +763,7 @@ impl MobileApi {
     ) -> Result<SnapshotPage, ContractError> {
         client.require_auth();
         ensure_not_paused(&env)?;
-        require_registered(&env, &client)?;
+        require_active(&env, &client)?;
         consume_rate_limit(&env, &client)?;
         validate_limit(limit)?;
 
@@ -687,7 +805,7 @@ impl MobileApi {
     ) -> Result<Vec<Symbol>, ContractError> {
         client.require_auth();
         ensure_not_paused(&env)?;
-        require_registered(&env, &client)?;
+        require_active(&env, &client)?;
         consume_rate_limit(&env, &client)?;
         if topics.is_empty() {
             return Err(ContractError::InvalidTopics);
@@ -727,7 +845,7 @@ impl MobileApi {
     ) -> Result<Vec<Symbol>, ContractError> {
         client.require_auth();
         ensure_not_paused(&env)?;
-        require_registered(&env, &client)?;
+        require_active(&env, &client)?;
         consume_rate_limit(&env, &client)?;
         if topics.is_empty() {
             return Err(ContractError::InvalidTopics);
@@ -760,7 +878,7 @@ impl MobileApi {
     pub fn unsubscribe(env: Env, client: Address) -> Result<(), ContractError> {
         client.require_auth();
         ensure_not_paused(&env)?;
-        require_registered(&env, &client)?;
+        require_active(&env, &client)?;
         env.storage()
             .persistent()
             .remove(&DataKey::Subscription(client.clone()));
@@ -787,7 +905,7 @@ impl MobileApi {
     ) -> Result<SyncPage, ContractError> {
         client.require_auth();
         ensure_not_paused(&env)?;
-        require_registered(&env, &client)?;
+        require_active(&env, &client)?;
         // Validate and look up the subscription before charging the window (issue #2147).
         validate_limit(limit)?;
         let topics: Vec<Symbol> = env

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Mobile API (`contracts/mobile-api`)
+- Added a `mobile_sync_fuzz` fuzz target for the sync cursor. It checks that `next_seq` never moves backwards and never exceeds `latest_seq` (closes [#2152](https://github.com/TwinTrustMainstay/Mainstay/issues/2152))
+- Fixed: a `sync` or `pull_notifications` cursor past `latest_seq` now returns `ChangeNotFound` instead of a `next_seq` beyond the head (closes [#2152](https://github.com/TwinTrustMainstay/Mainstay/issues/2152))
+- Changed: `get_latest_seq` now takes the client address and requires a registered client. The call counts against the rate limit (closes [#2153](https://github.com/TwinTrustMainstay/Mainstay/issues/2153))
+- Added admin-only `suspend_client` (with reinstatement) and `deregister_client`, plus `is_client_suspended`. Suspended and deregistered clients get `ClientSuspended` (code 13) and cannot re-register until reinstated. Emits `CLI_SUSP` and `CLI_DEREG` (closes [#2154](https://github.com/TwinTrustMainstay/Mainstay/issues/2154))
+- Fixed: `set_rate_limit` now restarts every client's rate window under the new limit, so a tightened limit applies immediately. `RateWindow` gained an `epoch` field, so windows from earlier deployments need a reset before upgrade (closes [#2155](https://github.com/TwinTrustMainstay/Mainstay/issues/2155))
 ### Engineer bonds (#2128-#2131)
 - `engineer-bond`: a slashed engineer may withdraw without reaching `RECOVERY_STREAK` once `SLASH_EXIT_SECS` (180 days) has passed since the most recent slash, so an admin key loss cannot lock the stake forever (closes [#2128](https://github.com/TwinTrustMainstay/Mainstay/issues/2128))
 - `engineer-bond`: a dispute that lapses after `DISPUTE_TIMEOUT_SECS` is recorded with outcome `TimedOut` and a `DisputeTimedOut` history event. It no longer emits `DisputeResolved`. `resolve_dispute` rejects `Pending` and `TimedOut` (`InvalidOutcome`) (closes [#2129](https://github.com/TwinTrustMainstay/Mainstay/issues/2129))

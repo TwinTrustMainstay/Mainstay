@@ -1,5 +1,7 @@
 # Error Reference
 
+> **Last updated:** 2026-12-17 · **Doc version:** 0.1.0
+
 This document lists every `ContractError` variant across the three core contracts — **AssetRegistry**, **EngineerRegistry**, and **Lifecycle** — together with the **Lending**, **Marketplace**, and **Governance** contracts. For each code you'll find the numeric value, when it is raised, and how to resolve it.
 
 ---
@@ -300,14 +302,16 @@ Errors returned by the `mobile-api` contract (`contracts/mobile-api`).
 | 7 | `InvalidLimit` | `limit` was 0 or above `MAX_PAGE_SIZE` (100). |
 | 8 | `InvalidTopics` | A subscription must have between 1 and `MAX_SUBSCRIPTION_TOPICS` (16) topics. |
 | 9 | `InvalidRateLimitConfig` | Rate-limit settings were outside the allowed bounds. |
-| 10 | `ChangeNotFound` | The sequence number is outside the retained change log. |
+| 10 | `ChangeNotFound` | The sequence number is outside the retained change log, or a `sync` / `pull_notifications` cursor is past `latest_seq`. |
 | 11 | `NoSubscription` | `pull_notifications` was called before `subscribe`. Also returned by `remove_topics` when the client has no subscription. |
 | 12 | `Paused` | The admin paused the contract. Writes and change reads are refused until `unpause`. Retry later. |
+| 13 | `ClientSuspended` | The client was suspended or deregistered by the admin. Its calls, including re-registration, are refused until the admin reinstates it with `suspend_client(admin, client, false)`. |
 
 ### Resolution guidance
 
 - **`UnsupportedApiVersion`** – the app is too old to talk to this server. Ship an update.
 - **`RateLimitExceeded`** – back off until the window resets (`get_rate_limit` returns the window length). Batch reads where possible.
+- **`ClientSuspended`** – access was revoked on purpose. Do not retry. Contact the operator; only an admin can reinstate the client.
 - **`ChangeNotFound`** – the cursor is outside the retained log. Use `sync` and check `full_resync_required` instead of calling `get_change` directly.
 - **`Paused`** – an incident is in progress. Keep local data, stop retrying in a loop, and resume when the app is told the feed is available.
 

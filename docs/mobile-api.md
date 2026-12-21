@@ -1,5 +1,7 @@
 # Mobile API (`contracts/mobile-api`)
 
+> **Last updated:** 2026-12-17 · **Doc version:** 0.1.0
+
 Mobile clients need to stay in sync with on-chain state without holding a
 connection to the chain. The `mobile-api` contract provides the on-chain part of
 that: a bounded change feed, cursor-based sync, topic subscriptions, rate limits,
@@ -29,6 +31,31 @@ and API version negotiation. Heavy payloads stay off-chain, referenced by hash.
   If a client's cursor falls before that window, `sync` returns
   `full_resync_required = true` with no changes. The client follows the resync
   protocol below.
+- A cursor *past* `latest_seq` is rejected with `ChangeNotFound`. It never
+  produces a `next_seq` beyond the head.
+
+## Head visibility
+
+`get_latest_seq` returns the total number of changes ever published, which
+shows platform activity to anyone who reads it. The call therefore requires
+a registered client. It also counts against that client's rate limit, the same
+as `sync`. Unregistered callers get `ClientNotRegistered`.
+
+## Revocation
+
+The admin can cut off a client that is lost or compromised:
+
+- `suspend_client(admin, client, true)` blocks every client call with
+  `ClientSuspended`, including `sync`, `pull_notifications`, `subscribe`,
+  `unsubscribe`, `get_latest_seq` and re-registration. The registration and
+  subscription are kept. `suspend_client(admin, client, false)` reinstates it.
+- `deregister_client(admin, client)` removes the registration, subscription
+  and rate window, and blocks re-registration. Without that block, a lost device
+  could register itself again. Only an admin can lift it, with
+  `suspend_client(admin, client, false)`, and then the client must register again.
+
+Both emit an event (`CLI_SUSP` with the new flag, `CLI_DEREG`) so operators can
+audit access changes. `is_client_suspended` reports the current state.
 
 ## Resync protocol
 
@@ -93,7 +120,17 @@ capped at `MAX_PAGE_SIZE` (100).
 
 Each registered client has a sliding window (default 60 requests per 60 seconds),
 set by the admin with `set_rate_limit` within the bounds
-`1..=10_000` requests and `1..=86_400` seconds. The window is kept on a fixed grid, and the previous grid window still counts toward the estimate in proportion to how much of it overlaps the last `window_secs`, so a burst at the end of one window cannot be repeated at the start of the next. `sync`, `pull_notifications`, `get_snapshot_page`, `subscribe`, `add_topics` and `remove_topics` count against the window. Requests that fail validation (an out-of-range `limit`, invalid topics, or a `pull_notifications` call without a subscription) are rejected before they are charged. `unsubscribe` is not rate limited. Calls refused with `Paused` do not count. Clients must authenticate, so the limit cannot be bypassed by changing arguments.
+`1..=10_000` requests and `1..=86_400` seconds.
+A change to these settings restarts every client's current window under the new
+limit, so a tightened limit applies at once. Each client then gets the new budget
+from a fresh window, and no client stays stuck over the new limit. The window is kept on a fixed
+grid, and the previous grid window still counts toward the estimate in proportion to how much of it
+overlaps the last `window_secs`, so a burst at the end of one window cannot be repeated at the start
+of the next. `sync`, `pull_notifications`, `get_latest_seq`, `get_snapshot_page`, `subscribe`,
+`add_topics` and `remove_topics` count against the window. Requests that fail validation (an
+out-of-range `limit`, invalid topics, or a `pull_notifications` call without a subscription) are
+rejected before they are charged. `unsubscribe` is not rate limited. Calls refused with `Paused` do
+not count. Clients must authenticate, so the limit cannot be bypassed by changing arguments.
 
 ## Versioning policy
 
