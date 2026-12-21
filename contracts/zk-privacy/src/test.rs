@@ -192,6 +192,30 @@ fn maintenance_submission_requires_a_roster() {
 }
 
 #[test]
+fn maintenance_records_can_reach_the_storage_limit() {
+    let (env, id, admin) = setup();
+    let client = ZkPrivacyClient::new(&env, &id);
+    let engineer = blinding_from_seed(&env, &seed(&env, 10), b"eng-limit");
+    client.register_roster_commitment(&admin, &commit_value(&env, 11, &engineer));
+    let roster = client.get_roster();
+    let submitter = Address::generate(&env);
+    client.set_maintenance_submitter(&admin, &submitter, &true);
+
+    for i in 0..MAX_MAINTENANCE_RECORDS {
+        let mut domain = b"maintenance-limit-".to_vec();
+        domain.push(i as u8);
+        let rec_blind = blinding_from_seed(&env, &seed(&env, 4), &domain);
+        let record = commit_value(&env, 11, &rec_blind);
+        let proof = prove_membership(
+            &env, 9, &record, &roster, 0, &rec_blind, &engineer, &seed(&env, 5),
+        );
+        client.submit_maintenance_proof(&submitter, &9, &record, &proof);
+    }
+
+    assert_eq!(client.get_maintenance_records(&9).len(), MAX_MAINTENANCE_RECORDS);
+}
+
+#[test]
 fn maintenance_submission_rejects_unauthorised_caller() {
     let (env, id, admin) = setup();
     let client = ZkPrivacyClient::new(&env, &id);
