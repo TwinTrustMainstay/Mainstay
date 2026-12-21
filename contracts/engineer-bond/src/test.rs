@@ -1,13 +1,13 @@
 #![cfg(test)]
 
 use crate::{
-    DisputeOutcome, EngineerBond, EngineerBondClient, EventKind, DISPUTE_TIMEOUT_SECS, MAX_HISTORY,
-    MAX_REASON_LEN, RECOVERY_STREAK,
+    DisputeOutcome, EngineerBond, EngineerBondClient, EventKind, DISPUTE_TIMEOUT_SECS,
+    HISTORY_SCHEMA_VERSION, MAX_HISTORY, MAX_REASON_LEN, RECOVERY_STREAK, SLASH_EXIT_SECS,
 };
 use soroban_sdk::{
     testutils::{Address as _, Ledger as _},
     token::{Client as TokenClient, StellarAssetClient},
-    Address, BytesN, Env, String,
+    Address, BytesN, Env, Error, String,
 };
 
 struct Ctx<'a> {
@@ -59,12 +59,16 @@ fn test_evidence(env: &Env) -> BytesN<32> {
     BytesN::from_array(env, &[7u8; 32])
 }
 
+/// Amount claimed by the dispute helpers below. Linked slashes in tests stay within it.
+const TEST_CLAIM: i128 = 200;
+
 fn open_test_dispute(ctx: &Ctx, eng: &Address) -> u32 {
     ctx.client.open_dispute(
         &ctx.admin,
         eng,
         &test_reason(ctx.env),
         &test_evidence(ctx.env),
+        &TEST_CLAIM,
     )
 }
 
@@ -429,7 +433,13 @@ fn run_random_sequence(seed: u64, steps: u32) {
                 let _ = ctx.client.try_record_performance(&ctx.admin, eng, &good);
             }
             4 => {
-                let _ = ctx.client.try_open_dispute(&ctx.admin, eng, &String::from_str(&env, "random"), &BytesN::from_array(&env, &[1u8; 32]));
+                let _ = ctx.client.try_open_dispute(
+                    &ctx.admin,
+                    eng,
+                    &String::from_str(&env, "random"),
+                    &BytesN::from_array(&env, &[1u8; 32]),
+                    &TEST_CLAIM,
+                );
             }
             _ => {
                 let outcome = if rng.below(2) == 0 {
@@ -552,6 +562,55 @@ fn withdrawal_allowed_after_dispute_deadline() {
 }
 
 #[test]
+#[should_panic(expected = "Error(Contract, #8)")]
+fn slashed_withdrawal_blocked_just_before_slash_exit_window() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    env.ledger().set_timestamp(1_000);
+    ctx.client.slash(&ctx.admin, &eng, &100, &None);
+    env.ledger().set_timestamp(1_000 + SLASH_EXIT_SECS - 1);
+    ctx.client.withdraw_bond(&eng, &100);
+}
+
+#[test]
+fn slashed_engineer_withdraws_without_streak_after_slash_exit_window() {
+    // Admin never records good jobs (e.g. admin key lost). The time-based exit must still
+    // return the remaining stake to the engineer.
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    env.ledger().set_timestamp(1_000);
+    ctx.client.slash(&ctx.admin, &eng, &100, &None);
+    env.ledger().set_timestamp(1_000 + SLASH_EXIT_SECS);
+
+    ctx.client.withdraw_bond(&eng, &400);
+
+    let bond = ctx.client.get_bond(&eng);
+    assert_eq!(bond.staked, 0);
+    assert_eq!(bond.good_streak, 0);
+    assert_eq!(ctx.token.balance(&eng), 900);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #8)")]
+fn repeated_slash_restarts_slash_exit_window() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    env.ledger().set_timestamp(1_000);
+    ctx.client.slash(&ctx.admin, &eng, &100, &None);
+    env.ledger().set_timestamp(1_000 + SLASH_EXIT_SECS - 10);
+    ctx.client.slash(&ctx.admin, &eng, &50, &None);
+    // The first window has passed, but the second slash restarted it.
+    env.ledger().set_timestamp(1_000 + SLASH_EXIT_SECS);
+    ctx.client.withdraw_bond(&eng, &100);
+}
+
+#[test]
 fn record_performance_rejects_engineer_without_bond() {
     let env = Env::default();
     let ctx = setup(&env, 0);
@@ -575,7 +634,13 @@ fn open_dispute_rejects_engineer_without_bond() {
     let eng = Address::generate(&env);
     assert!(ctx
         .client
-        .try_open_dispute(&ctx.admin, &eng, &test_reason(&env), &test_evidence(&env))
+        .try_open_dispute(
+            &ctx.admin,
+            &eng,
+            &test_reason(&env),
+            &test_evidence(&env),
+            &TEST_CLAIM
+        )
         .is_err());
     let exists = env.as_contract(&ctx.contract_id, || {
         env.storage()
@@ -595,7 +660,7 @@ fn open_dispute_stores_reason_evidence_and_actor() {
     let evidence = BytesN::from_array(&env, &[9u8; 32]);
     let id = ctx
         .client
-        .open_dispute(&ctx.admin, &eng, &reason, &evidence);
+        .open_dispute(&ctx.admin, &eng, &reason, &evidence, &TEST_CLAIM);
 
     let record = ctx.client.get_dispute(&eng, &id);
     assert_eq!(record.opened_by, ctx.admin);
@@ -623,7 +688,7 @@ fn dispute_record_survives_resolution() {
     let evidence = BytesN::from_array(&env, &[3u8; 32]);
     let id = ctx
         .client
-        .open_dispute(&ctx.admin, &eng, &reason, &evidence);
+        .open_dispute(&ctx.admin, &eng, &reason, &evidence, &TEST_CLAIM);
     ctx.client
         .resolve_dispute(&ctx.admin, &eng, &DisputeOutcome::Upheld);
 
@@ -645,6 +710,7 @@ fn open_dispute_rejects_empty_reason() {
         &eng,
         &String::from_str(&env, ""),
         &test_evidence(&env),
+        &TEST_CLAIM,
     );
 }
 
@@ -657,7 +723,7 @@ fn open_dispute_accepts_reason_at_max_length() {
     let reason = String::from_str(&env, &"r".repeat(MAX_REASON_LEN as usize));
     let id = ctx
         .client
-        .open_dispute(&ctx.admin, &eng, &reason, &test_evidence(&env));
+        .open_dispute(&ctx.admin, &eng, &reason, &test_evidence(&env), &TEST_CLAIM);
 
     assert_eq!(ctx.client.get_dispute(&eng, &id).reason, reason);
 }
@@ -674,5 +740,707 @@ fn open_dispute_rejects_reason_over_max_length() {
         &eng,
         &String::from_str(&env, &"r".repeat(MAX_REASON_LEN as usize + 1)),
         &test_evidence(&env),
+        &TEST_CLAIM,
     );
+}
+
+/// Contract error code for [`crate::ContractError::Paused`].
+fn paused_error() -> Error {
+    Error::from_contract_error(17)
+}
+
+#[test]
+fn pause_is_admin_only() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    assert!(!ctx.client.is_paused());
+    ctx.client.pause(&ctx.admin);
+    assert!(ctx.client.is_paused());
+    ctx.client.unpause(&ctx.admin);
+    assert!(!ctx.client.is_paused());
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn non_admin_cannot_pause() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let stranger = Address::generate(&env);
+    ctx.client.pause(&stranger);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn non_admin_cannot_unpause() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    ctx.client.pause(&ctx.admin);
+    let stranger = Address::generate(&env);
+    ctx.client.unpause(&stranger);
+}
+
+#[test]
+fn every_state_changing_call_is_blocked_while_paused() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 10_000);
+    // Put the engineer in a state where every mutating call would otherwise be valid:
+    // a bond, a poor job, a slash (so a withdrawal would need recovery), and no dispute.
+    ctx.client.post_bond(&eng, &1_000);
+    ctx.client.record_performance(&ctx.admin, &eng, &false);
+    ctx.client.slash(&ctx.admin, &eng, &100, &None);
+
+    ctx.client.pause(&ctx.admin);
+
+    let reason = test_reason(&env);
+    let evidence = test_evidence(&env);
+    assert_eq!(
+        ctx.client.try_post_bond(&eng, &100).unwrap_err(),
+        Ok(paused_error())
+    );
+    assert_eq!(
+        ctx.client
+            .try_record_performance(&ctx.admin, &eng, &true)
+            .unwrap_err(),
+        Ok(paused_error())
+    );
+    assert_eq!(
+        ctx.client
+            .try_open_dispute(&ctx.admin, &eng, &reason, &evidence, &TEST_CLAIM)
+            .unwrap_err(),
+        Ok(paused_error())
+    );
+    assert_eq!(
+        ctx.client
+            .try_slash(&ctx.admin, &eng, &10, &None)
+            .unwrap_err(),
+        Ok(paused_error())
+    );
+    assert_eq!(
+        ctx.client.try_withdraw_bond(&eng, &10).unwrap_err(),
+        Ok(paused_error())
+    );
+    assert_eq!(
+        ctx.client
+            .try_resolve_dispute(&ctx.admin, &eng, &DisputeOutcome::Dismissed)
+            .unwrap_err(),
+        Ok(paused_error())
+    );
+
+    // Nothing changed while paused.
+    assert_eq!(ctx.client.get_bond(&eng).staked, 900);
+    assert_eq!(ctx.client.get_history(&eng).len(), 3);
+
+    // Read-only calls keep working.
+    assert!(ctx.client.is_paused());
+    assert_eq!(ctx.client.get_bond(&eng).slashed_total, 100);
+}
+
+#[test]
+fn unpause_restores_state_changing_calls() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.pause(&ctx.admin);
+    assert!(ctx.client.try_post_bond(&eng, &100).is_err());
+
+    ctx.client.unpause(&ctx.admin);
+    ctx.client.post_bond(&eng, &100);
+    assert_eq!(ctx.client.get_bond(&eng).staked, 100);
+}
+
+/// Fills an engineer's history to [`MAX_HISTORY`] entries and beyond, then returns the engineer.
+fn engineer_with_full_history(ctx: &Ctx) -> Address {
+    let eng = funded_engineer(ctx, 1_000);
+    ctx.client.post_bond(&eng, &1);
+    for _ in 0..(MAX_HISTORY + 9) {
+        ctx.client.record_performance(&ctx.admin, &eng, &true);
+    }
+    eng
+}
+
+#[test]
+fn history_page_matches_full_history_at_max_length() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = engineer_with_full_history(&ctx);
+
+    let full = ctx.client.get_history(&eng);
+    assert_eq!(full.len(), MAX_HISTORY);
+    assert_eq!(ctx.client.get_history_page(&eng, &0, &MAX_HISTORY), full);
+}
+
+#[test]
+fn history_page_walks_the_whole_max_length_history() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = engineer_with_full_history(&ctx);
+    let full = ctx.client.get_history(&eng);
+
+    let page_size = 7;
+    let mut collected = soroban_sdk::Vec::new(&env);
+    let mut offset = 0;
+    loop {
+        let page = ctx.client.get_history_page(&eng, &offset, &page_size);
+        if page.is_empty() {
+            break;
+        }
+        assert!(page.len() <= page_size);
+        for event in page.iter() {
+            collected.push_back(event);
+        }
+        offset += page.len();
+    }
+    assert_eq!(collected, full);
+}
+
+#[test]
+fn history_page_last_page_is_partial() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = engineer_with_full_history(&ctx);
+    let full = ctx.client.get_history(&eng);
+
+    let tail = ctx.client.get_history_page(&eng, &(MAX_HISTORY - 3), &10);
+    assert_eq!(tail.len(), 3);
+    assert_eq!(tail.get(0).unwrap(), full.get(MAX_HISTORY - 3).unwrap());
+    assert_eq!(tail.get(2).unwrap(), full.get(MAX_HISTORY - 1).unwrap());
+}
+
+#[test]
+fn history_page_limit_is_capped_at_max_history() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = engineer_with_full_history(&ctx);
+
+    let page = ctx.client.get_history_page(&eng, &0, &u32::MAX);
+    assert_eq!(page.len(), MAX_HISTORY);
+}
+
+#[test]
+fn history_page_out_of_range_or_zero_limit_is_empty() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = engineer_with_full_history(&ctx);
+
+    assert!(ctx
+        .client
+        .get_history_page(&eng, &MAX_HISTORY, &10)
+        .is_empty());
+    assert!(ctx
+        .client
+        .get_history_page(&eng, &u32::MAX, &u32::MAX)
+        .is_empty());
+    assert!(ctx.client.get_history_page(&eng, &0, &0).is_empty());
+}
+
+#[test]
+fn history_page_for_unknown_engineer_is_empty() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let stranger = Address::generate(&env);
+    assert!(ctx.client.get_history_page(&stranger, &0, &10).is_empty());
+}
+
+#[test]
+fn every_history_entry_carries_the_schema_version() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &100);
+    ctx.client.record_performance(&ctx.admin, &eng, &false);
+    let dispute_id = open_test_dispute(&ctx, &eng);
+    ctx.client
+        .resolve_dispute(&ctx.admin, &eng, &DisputeOutcome::Dismissed);
+    ctx.client.slash(&ctx.admin, &eng, &10, &Some(dispute_id));
+
+    let history = ctx.client.get_history(&eng);
+    assert_eq!(history.len(), 5);
+    for event in history.iter() {
+        assert_eq!(event.schema_version, HISTORY_SCHEMA_VERSION);
+    }
+    assert_eq!(HISTORY_SCHEMA_VERSION, 1);
+}
+
+/// Contract error value for a given [`crate::ContractError`] code.
+fn contract_error(code: u32) -> Error {
+    Error::from_contract_error(code)
+}
+
+#[test]
+fn engineer_can_contest_a_poor_job() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &100);
+    ctx.client.record_performance(&ctx.admin, &eng, &false);
+
+    // History: Posted at 0, PoorJob at 1.
+    let id =
+        ctx.client
+            .open_performance_dispute(&eng, &1, &test_reason(&env), &test_evidence(&env));
+    assert_eq!(id, 1);
+
+    let dispute = ctx.client.get_dispute(&eng, &id);
+    assert_eq!(dispute.opened_by, eng);
+    assert_eq!(dispute.outcome, DisputeOutcome::Pending);
+    assert_eq!(dispute.reason, test_reason(&env));
+    let contested = dispute.contested_entry.get(0).unwrap();
+    assert_eq!(contested.kind, EventKind::PoorJob);
+    assert_eq!(contested, ctx.client.get_history(&eng).get(1).unwrap());
+
+    let bond = ctx.client.get_bond(&eng);
+    assert!(bond.dispute_open);
+    assert_eq!(bond.dispute_count, 1);
+    assert!(!ctx.client.is_bonded(&eng));
+}
+
+#[test]
+fn admin_dispute_has_no_contested_entry() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &100);
+    let id = open_test_dispute(&ctx, &eng);
+    assert!(ctx.client.get_dispute(&eng, &id).contested_entry.is_empty());
+}
+
+#[test]
+fn engineer_dispute_blocks_withdrawal_until_admin_resolves_it() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &100);
+    ctx.client.record_performance(&ctx.admin, &eng, &false);
+    ctx.client
+        .open_performance_dispute(&eng, &1, &test_reason(&env), &test_evidence(&env));
+
+    assert_eq!(
+        ctx.client.try_withdraw_bond(&eng, &10).unwrap_err(),
+        Ok(contract_error(7))
+    );
+
+    ctx.client
+        .resolve_dispute(&ctx.admin, &eng, &DisputeOutcome::Upheld);
+    let dispute = ctx.client.get_dispute(&eng, &1);
+    assert_eq!(dispute.outcome, DisputeOutcome::Upheld);
+    assert!(!ctx.client.get_bond(&eng).dispute_open);
+    ctx.client.withdraw_bond(&eng, &10);
+    assert_eq!(ctx.token.balance(&eng), 910);
+}
+
+#[test]
+fn performance_dispute_rejects_entry_that_is_not_a_poor_job() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &100);
+    ctx.client.record_performance(&ctx.admin, &eng, &true);
+
+    // Index 0 is Posted and index 1 is GoodJob.
+    for index in [0u32, 1] {
+        assert_eq!(
+            ctx.client
+                .try_open_performance_dispute(
+                    &eng,
+                    &index,
+                    &test_reason(&env),
+                    &test_evidence(&env)
+                )
+                .unwrap_err(),
+            Ok(contract_error(19))
+        );
+    }
+    assert!(!ctx.client.get_bond(&eng).dispute_open);
+}
+
+#[test]
+fn performance_dispute_rejects_index_past_end_of_history() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &100);
+    ctx.client.record_performance(&ctx.admin, &eng, &false);
+
+    assert_eq!(
+        ctx.client
+            .try_open_performance_dispute(&eng, &2, &test_reason(&env), &test_evidence(&env))
+            .unwrap_err(),
+        Ok(contract_error(18))
+    );
+}
+
+#[test]
+fn performance_dispute_rejects_engineer_without_bond() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let stranger = Address::generate(&env);
+    assert_eq!(
+        ctx.client
+            .try_open_performance_dispute(&stranger, &0, &test_reason(&env), &test_evidence(&env))
+            .unwrap_err(),
+        Ok(contract_error(18))
+    );
+}
+
+#[test]
+fn performance_dispute_rejects_empty_and_long_reasons() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &100);
+    ctx.client.record_performance(&ctx.admin, &eng, &false);
+
+    assert_eq!(
+        ctx.client
+            .try_open_performance_dispute(
+                &eng,
+                &1,
+                &String::from_str(&env, ""),
+                &test_evidence(&env)
+            )
+            .unwrap_err(),
+        Ok(contract_error(13))
+    );
+    let long = String::from_bytes(&env, &[b'x'; (MAX_REASON_LEN + 1) as usize]);
+    assert_eq!(
+        ctx.client
+            .try_open_performance_dispute(&eng, &1, &long, &test_evidence(&env))
+            .unwrap_err(),
+        Ok(contract_error(14))
+    );
+}
+
+#[test]
+fn performance_dispute_is_blocked_while_another_dispute_is_open() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &100);
+    ctx.client.record_performance(&ctx.admin, &eng, &false);
+    open_test_dispute(&ctx, &eng);
+
+    assert_eq!(
+        ctx.client
+            .try_open_performance_dispute(&eng, &1, &test_reason(&env), &test_evidence(&env))
+            .unwrap_err(),
+        Ok(contract_error(9))
+    );
+}
+
+#[test]
+fn performance_dispute_is_blocked_while_paused() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &100);
+    ctx.client.record_performance(&ctx.admin, &eng, &false);
+    ctx.client.pause(&ctx.admin);
+
+    assert_eq!(
+        ctx.client
+            .try_open_performance_dispute(&eng, &1, &test_reason(&env), &test_evidence(&env))
+            .unwrap_err(),
+        Ok(paused_error())
+    );
+}
+
+#[test]
+fn contested_entry_survives_history_truncation() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &100);
+    ctx.client.record_performance(&ctx.admin, &eng, &false);
+    let id =
+        ctx.client
+            .open_performance_dispute(&eng, &1, &test_reason(&env), &test_evidence(&env));
+    ctx.client
+        .resolve_dispute(&ctx.admin, &eng, &DisputeOutcome::Dismissed);
+
+    // Push the poor job out of the capped history.
+    for _ in 0..MAX_HISTORY {
+        ctx.client.record_performance(&ctx.admin, &eng, &true);
+    }
+    assert!(ctx
+        .client
+        .get_history(&eng)
+        .iter()
+        .all(|e| e.kind != EventKind::PoorJob));
+
+    let dispute = ctx.client.get_dispute(&eng, &id);
+    assert_eq!(
+        dispute.contested_entry.get(0).unwrap().kind,
+        EventKind::PoorJob
+    );
+}
+
+#[test]
+fn timed_out_dispute_records_timed_out_outcome() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    env.ledger().set_timestamp(1_000);
+    let id = open_test_dispute(&ctx, &eng);
+    env.ledger().set_timestamp(1_000 + DISPUTE_TIMEOUT_SECS);
+
+    ctx.client.withdraw_bond(&eng, &100);
+
+    let record = ctx.client.get_dispute(&eng, &id);
+    assert_eq!(record.outcome, DisputeOutcome::TimedOut);
+    assert_eq!(record.reason, test_reason(&env));
+    assert_eq!(record.evidence_hash, test_evidence(&env));
+}
+
+#[test]
+fn timeout_is_logged_as_its_own_event_not_dispute_resolved() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    env.ledger().set_timestamp(1_000);
+    open_test_dispute(&ctx, &eng);
+    env.ledger().set_timestamp(1_000 + DISPUTE_TIMEOUT_SECS);
+
+    ctx.client.withdraw_bond(&eng, &100);
+
+    let history = ctx.client.get_history(&eng);
+    let mut timed_out = 0;
+    let mut resolved = 0;
+    for event in history.iter() {
+        match event.kind {
+            EventKind::DisputeTimedOut => timed_out += 1,
+            EventKind::DisputeResolved => resolved += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(timed_out, 1);
+    assert_eq!(resolved, 0);
+}
+
+#[test]
+fn admin_resolution_still_records_resolved_not_timed_out() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    env.ledger().set_timestamp(1_000);
+    let id = open_test_dispute(&ctx, &eng);
+    ctx.client
+        .resolve_dispute(&ctx.admin, &eng, &DisputeOutcome::Dismissed);
+
+    assert_eq!(
+        ctx.client.get_dispute(&eng, &id).outcome,
+        DisputeOutcome::Dismissed
+    );
+    let history = ctx.client.get_history(&eng);
+    assert!(history.iter().all(|e| e.kind != EventKind::DisputeTimedOut));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #15)")]
+fn resolve_dispute_rejects_timed_out_outcome() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    open_test_dispute(&ctx, &eng);
+    ctx.client
+        .resolve_dispute(&ctx.admin, &eng, &DisputeOutcome::TimedOut);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #15)")]
+fn resolve_dispute_rejects_pending_outcome() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    open_test_dispute(&ctx, &eng);
+    ctx.client
+        .resolve_dispute(&ctx.admin, &eng, &DisputeOutcome::Pending);
+}
+
+#[test]
+fn open_dispute_stores_claimed_amount() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    let id = open_test_dispute(&ctx, &eng);
+    assert_eq!(ctx.client.get_dispute(&eng, &id).claimed, TEST_CLAIM);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #4)")]
+fn open_dispute_rejects_non_positive_claim() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    ctx.client.open_dispute(
+        &ctx.admin,
+        &eng,
+        &test_reason(&env),
+        &test_evidence(&env),
+        &0,
+    );
+}
+
+#[test]
+fn linked_slashes_may_sum_exactly_to_claim() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    let id = open_test_dispute(&ctx, &eng);
+    ctx.client
+        .resolve_dispute(&ctx.admin, &eng, &DisputeOutcome::Upheld);
+
+    ctx.client.slash(&ctx.admin, &eng, &120, &Some(id));
+    ctx.client.slash(&ctx.admin, &eng, &80, &Some(id));
+
+    assert_eq!(ctx.client.get_dispute(&eng, &id).slashed_total, TEST_CLAIM);
+    assert_eq!(ctx.client.get_bond(&eng).staked, 300);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #16)")]
+fn slash_linked_past_claim_is_rejected() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    let id = open_test_dispute(&ctx, &eng);
+    ctx.client
+        .resolve_dispute(&ctx.admin, &eng, &DisputeOutcome::Upheld);
+
+    ctx.client.slash(&ctx.admin, &eng, &120, &Some(id));
+    // 120 + 81 exceeds the 200 claimed.
+    ctx.client.slash(&ctx.admin, &eng, &81, &Some(id));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #16)")]
+fn single_slash_larger_than_claim_is_rejected() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    let id = open_test_dispute(&ctx, &eng);
+    ctx.client
+        .resolve_dispute(&ctx.admin, &eng, &DisputeOutcome::Upheld);
+
+    // Even though the bond holds 500, one dispute cannot claim more than it was opened for.
+    ctx.client.slash(&ctx.admin, &eng, &201, &Some(id));
+}
+
+#[test]
+fn unlinked_slash_is_not_limited_by_any_claim() {
+    let env = Env::default();
+    let ctx = setup(&env, 0);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    let id = open_test_dispute(&ctx, &eng);
+    ctx.client
+        .resolve_dispute(&ctx.admin, &eng, &DisputeOutcome::Upheld);
+
+    ctx.client.slash(&ctx.admin, &eng, &200, &Some(id));
+    // Slashes without a dispute link are not part of any claim.
+    ctx.client.slash(&ctx.admin, &eng, &250, &None);
+    assert_eq!(ctx.client.get_bond(&eng).slashed_total, 450);
+    assert_eq!(ctx.client.get_dispute(&eng, &id).slashed_total, 200);
+}
+
+#[test]
+fn partial_withdrawal_allowed_after_minimum_is_raised_for_existing_bond() {
+    let env = Env::default();
+    let ctx = setup(&env, 100);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+
+    ctx.client.set_min_bond(&ctx.admin, &400);
+
+    // Opened under a minimum of 100, so the floor stays at 100 after the raise.
+    assert_eq!(ctx.client.bond_floor(&eng), 100);
+    ctx.client.withdraw_bond(&eng, &100);
+    let bond = ctx.client.get_bond(&eng);
+    assert_eq!(bond.staked, 400);
+    assert_eq!(ctx.token.balance(&eng), 600);
+    assert!(ctx.client.is_bonded(&eng));
+}
+
+#[test]
+fn existing_bond_still_cannot_leave_dust_below_its_own_floor() {
+    let env = Env::default();
+    let ctx = setup(&env, 100);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    ctx.client.set_min_bond(&ctx.admin, &400);
+
+    // Remaining 50 is below the original floor of 100, so this is rejected.
+    assert!(ctx.client.try_withdraw_bond(&eng, &450).is_err());
+    // Withdrawing everything is still allowed.
+    ctx.client.withdraw_bond(&eng, &500);
+    assert_eq!(ctx.client.get_bond(&eng).staked, 0);
+}
+
+#[test]
+fn bond_opened_after_raise_uses_new_minimum() {
+    let env = Env::default();
+    let ctx = setup(&env, 100);
+    ctx.client.set_min_bond(&ctx.admin, &400);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+
+    assert_eq!(ctx.client.bond_floor(&eng), 400);
+    // Remaining 300 is below the new minimum of 400.
+    assert!(ctx.client.try_withdraw_bond(&eng, &200).is_err());
+    ctx.client.withdraw_bond(&eng, &100);
+    assert_eq!(ctx.client.get_bond(&eng).staked, 400);
+}
+
+#[test]
+fn reopening_a_fully_withdrawn_bond_adopts_current_minimum() {
+    let env = Env::default();
+    let ctx = setup(&env, 100);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &500);
+    ctx.client.withdraw_bond(&eng, &500);
+    ctx.client.set_min_bond(&ctx.admin, &400);
+
+    ctx.client.post_bond(&eng, &500);
+    assert_eq!(ctx.client.bond_floor(&eng), 400);
+}
+
+#[test]
+fn top_up_keeps_original_floor() {
+    let env = Env::default();
+    let ctx = setup(&env, 100);
+    let eng = funded_engineer(&ctx, 1_000);
+    ctx.client.post_bond(&eng, &150);
+    ctx.client.set_min_bond(&ctx.admin, &400);
+
+    ctx.client.post_bond(&eng, &100);
+    assert_eq!(ctx.client.bond_floor(&eng), 100);
+    ctx.client.withdraw_bond(&eng, &150);
+    assert_eq!(ctx.client.get_bond(&eng).staked, 100);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn non_admin_cannot_set_min_bond() {
+    let env = Env::default();
+    let ctx = setup(&env, 100);
+    let outsider = Address::generate(&env);
+    ctx.client.set_min_bond(&outsider, &400);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #4)")]
+fn set_min_bond_rejects_negative_minimum() {
+    let env = Env::default();
+    let ctx = setup(&env, 100);
+    ctx.client.set_min_bond(&ctx.admin, &-1);
 }
