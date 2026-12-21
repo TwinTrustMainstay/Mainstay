@@ -1202,6 +1202,20 @@ mod tests {
     }
 
     #[test]
+    fn token_bucket_accumulates_fractional_refills_at_low_rate() {
+        let mut bucket = TokenBucket::new(2, 1, 0).unwrap(); // one token per second
+        assert!(bucket.try_acquire(0));
+        assert!(bucket.try_acquire(0));
+        assert!(!bucket.try_acquire(0));
+
+        // Sub-token intervals must accumulate instead of being discarded.
+        for now in [100, 200, 300, 400, 500, 600, 700, 800, 900] {
+            assert!(!bucket.try_acquire(now), "only {now}ms elapsed");
+        }
+        assert!(bucket.try_acquire(1_000));
+    }
+
+    #[test]
     fn mesh_rejects_unknown_service() {
         let mut mesh = ServiceMesh::new();
         let clock = || 0;
