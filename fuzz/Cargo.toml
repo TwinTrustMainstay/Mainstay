@@ -73,6 +73,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "timestamping_fuzz"
+path = "fuzz_targets/timestamping_fuzz.rs"
+test = false
+doc = false
+bench = false
+
 # Prevent this from being lifted into the parent workspace.
 [workspace]
 members = ["."]

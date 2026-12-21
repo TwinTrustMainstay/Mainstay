@@ -8,6 +8,7 @@ const T0: u64 = 10_000;
 const PERIOD: u64 = 1_000;
 /// Treasury tokens minted to the admin in `setup`.
 const ADMIN_FUNDS: i128 = 1_000_000;
+const EXECUTION_WINDOW: u64 = 1_000;
 
 fn config() -> GovernanceConfig {
     GovernanceConfig {
@@ -16,6 +17,7 @@ fn config() -> GovernanceConfig {
         approval_threshold_bps: 5_000,
         min_proposal_shares: 10,
         execution_delay_secs: 0,
+        execution_window_secs: EXECUTION_WINDOW,
     }
 }
 
@@ -51,10 +53,35 @@ fn token_balance(ctx: &Ctx, who: &Address) -> i128 {
     token::Client::new(ctx.env, &ctx.token).balance(who)
 }
 
+/// Mints shares to a fresh holder in its own ledger. The ledger then advances, so
+/// the holder can propose from a later ledger than the one it was funded in.
 fn holder(ctx: &Ctx, shares: u64) -> Address {
     let addr = Address::generate(ctx.env);
     ctx.client.mint_shares(&ctx.admin, &addr, &shares);
+    next_ledger(ctx.env);
     addr
+}
+
+/// Mints shares to a fresh holder while respecting the per-epoch mint cap: each
+/// chunk is at most the 1,000-share floor, and the epoch advances after every mint.
+fn mint_paced(ctx: &Ctx, shares: u64) -> Address {
+    let addr = Address::generate(ctx.env);
+    let mut left = shares;
+    while left > 0 {
+        let chunk = left.min(1_000);
+        ctx.client.mint_shares(&ctx.admin, &addr, &chunk);
+        left -= chunk;
+        ctx.env
+            .ledger()
+            .with_mut(|li| li.timestamp += MINT_EPOCH_SECS);
+    }
+    next_ledger(ctx.env);
+    addr
+}
+
+fn next_ledger(env: &Env) {
+    env.ledger()
+        .with_mut(|li| li.sequence_number += 1);
 }
 
 fn contract_err(code: ContractError) -> soroban_sdk::Error {
@@ -126,6 +153,55 @@ fn transfer_emits_from_to_amount_event() {
 }
 
 #[test]
+fn mint_is_capped_per_epoch_and_resets_next_epoch() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    // The first mint of an empty registry gets the floor allowance.
+    let a = Address::generate(&env);
+    ctx.client.mint_shares(&ctx.admin, &a, &MINT_EPOCH_MIN_CAP);
+    assert_eq!(
+        ctx.client.try_mint_shares(&ctx.admin, &a, &1),
+        Err(Ok(contract_err(ContractError::MintCapExceeded)))
+    );
+    assert_eq!(ctx.client.get_total_shares(), MINT_EPOCH_MIN_CAP);
+
+    // A new epoch starts a fresh allowance, sized from the supply at its start.
+    at(&env, T0 + MINT_EPOCH_SECS);
+    let expected_cap = mint_cap_for_supply(MINT_EPOCH_MIN_CAP);
+    ctx.client.mint_shares(&ctx.admin, &a, &expected_cap);
+    assert_eq!(
+        ctx.client.try_mint_shares(&ctx.admin, &a, &1),
+        Err(Ok(contract_err(ContractError::MintCapExceeded)))
+    );
+}
+
+#[test]
+fn mint_cap_is_bps_of_supply_above_the_floor() {
+    // Below the point where 10% of supply exceeds the floor, the floor applies.
+    assert_eq!(mint_cap_for_supply(0), MINT_EPOCH_MIN_CAP);
+    assert_eq!(mint_cap_for_supply(10_000), MINT_EPOCH_MIN_CAP);
+    // Above it, the cap is `MINT_EPOCH_CAP_BPS` of the supply.
+    assert_eq!(mint_cap_for_supply(100_000), 10_000);
+    assert_eq!(mint_cap_for_supply(u64::MAX), u64::MAX / 10);
+}
+
+#[test]
+fn mint_event_carries_the_new_total() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let a = holder(&ctx, 100);
+
+    let events = env.events().all();
+    let (_contract, topics, data) = events.last().unwrap();
+    assert_eq!(
+        topics,
+        soroban_sdk::Vec::from_array(&env, [MINT_TOPIC.into_val(&env), a.clone().into_val(&env)])
+    );
+    let payload: (Address, u64, u64) = data.into_val(&env);
+    assert_eq!(payload, (ctx.admin.clone(), 100u64, 100u64));
+}
+
+#[test]
 fn fund_treasury_emits_funder_and_amount_event() {
     let env = Env::default();
     let ctx = setup(&env);
@@ -165,16 +241,103 @@ fn active_proposals_per_address_are_capped() {
     ctx.client
         .create_proposal(&other, &title(&env), &param_kind(1));
 
-    // Finalizing one of the proposer's proposals frees a slot.
-    at(&env, T0 + PERIOD);
-    ctx.client.finalize_proposal(&ids.get(0).unwrap());
-    ctx.client
-        .create_proposal(&proposer, &title(&env), &param_kind(1));
+    // While voting is still open, the cap holds. Finalizing one of the
+    // proposer's proposals after its period ends frees a slot.
+    at(&env, T0 + PERIOD - 1);
     assert_eq!(
         ctx.client
             .try_create_proposal(&proposer, &title(&env), &param_kind(1)),
         Err(Ok(contract_err(ContractError::ProposalLimitReached)))
     );
+    at(&env, T0 + PERIOD);
+    ctx.client.finalize_proposal(&ids.get(0).unwrap());
+    ctx.client
+        .create_proposal(&proposer, &title(&env), &param_kind(1));
+    // The create above also finalized the other ended proposals, so the cap is
+    // again available for a full set of new proposals.
+    for _ in 1..MAX_ACTIVE_PROPOSALS_PER_ADDRESS {
+        ctx.client
+            .create_proposal(&proposer, &title(&env), &param_kind(1));
+    }
+    assert_eq!(
+        ctx.client
+            .try_create_proposal(&proposer, &title(&env), &param_kind(1)),
+        Err(Ok(contract_err(ContractError::ProposalLimitReached)))
+    );
+}
+
+#[test]
+fn ended_proposals_are_finalized_by_the_proposers_next_create() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let proposer = holder(&ctx, 50);
+
+    let mut ids = Vec::new(&env);
+    for _ in 0..MAX_ACTIVE_PROPOSALS_PER_ADDRESS {
+        ids.push_back(
+            ctx.client
+                .create_proposal(&proposer, &title(&env), &param_kind(1)),
+        );
+    }
+    // Every proposal has ended, and none has been finalized by anyone.
+    at(&env, T0 + PERIOD);
+    for id in ids.iter() {
+        assert_eq!(ctx.client.get_proposal(&id).status, ProposalStatus::Active);
+    }
+
+    // The next create finalizes all of them and is not blocked by the cap.
+    let fresh = ctx
+        .client
+        .create_proposal(&proposer, &title(&env), &param_kind(1));
+    for id in ids.iter() {
+        let finalized = ctx.client.get_proposal(&id);
+        assert_eq!(finalized.status, ProposalStatus::NoQuorum);
+        assert_eq!(finalized.finalized_at, T0 + PERIOD);
+    }
+    assert_eq!(ctx.client.get_proposal(&fresh).status, ProposalStatus::Active);
+
+    // Only the new proposal occupies a slot, so the proposer can fill the cap again.
+    for _ in 1..MAX_ACTIVE_PROPOSALS_PER_ADDRESS {
+        ctx.client
+            .create_proposal(&proposer, &title(&env), &param_kind(1));
+    }
+    assert_eq!(
+        ctx.client
+            .try_create_proposal(&proposer, &title(&env), &param_kind(1)),
+        Err(Ok(contract_err(ContractError::ProposalLimitReached)))
+    );
+}
+
+#[test]
+fn finalizing_a_proposal_twice_does_not_double_count_slots() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let proposer = holder(&ctx, 50);
+    let first = ctx
+        .client
+        .create_proposal(&proposer, &title(&env), &param_kind(1));
+    let second = ctx
+        .client
+        .create_proposal(&proposer, &title(&env), &param_kind(1));
+
+    at(&env, T0 + PERIOD);
+    ctx.client.finalize_proposal(&first);
+    assert_eq!(
+        ctx.client.try_finalize_proposal(&first),
+        Err(Ok(contract_err(ContractError::AlreadyFinalized)))
+    );
+    // Only `second` is still open. The next create finalizes it, so the full cap
+    // of five is available again.
+    for _ in 0..MAX_ACTIVE_PROPOSALS_PER_ADDRESS {
+        ctx.client
+            .create_proposal(&proposer, &title(&env), &param_kind(1));
+    }
+    assert_eq!(
+        ctx.client
+            .try_create_proposal(&proposer, &title(&env), &param_kind(1)),
+        Err(Ok(contract_err(ContractError::ProposalLimitReached)))
+    );
+    assert_eq!(ctx.client.get_proposal(&second).status, ProposalStatus::NoQuorum);
 }
 
 #[test]
@@ -190,6 +353,41 @@ fn invalid_config_is_rejected() {
         client.try_initialize(&admin, &bad),
         Err(Ok(contract_err(ContractError::InvalidConfig)))
     );
+}
+
+#[test]
+fn shares_borrowed_within_one_ledger_do_not_qualify_a_proposer() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let lender = holder(&ctx, 100);
+    let borrower = Address::generate(&env);
+
+    // Borrow the shares, propose, and return them, all in the same ledger.
+    ctx.client.transfer_shares(&lender, &borrower, &100);
+    assert_eq!(
+        ctx.client
+            .try_create_proposal(&borrower, &title(&env), &param_kind(1)),
+        Err(Ok(contract_err(ContractError::InsufficientShares)))
+    );
+    ctx.client.transfer_shares(&borrower, &lender, &100);
+    assert_eq!(
+        ctx.client
+            .try_create_proposal(&borrower, &title(&env), &param_kind(1)),
+        Err(Ok(contract_err(ContractError::InsufficientShares)))
+    );
+}
+
+#[test]
+fn shares_held_since_an_earlier_ledger_qualify_a_proposer() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let lender = holder(&ctx, 100);
+    let holder_b = Address::generate(&env);
+
+    ctx.client.transfer_shares(&lender, &holder_b, &100);
+    next_ledger(&env);
+    ctx.client
+        .create_proposal(&holder_b, &title(&env), &param_kind(1));
 }
 
 #[test]
@@ -455,6 +653,57 @@ fn vote_cap_is_enforced() {
     );
 }
 
+/// Issue #2110: 100 dust voters must not fill the cap against a large holder. Each
+/// dust vote is rejected before it takes a slot, so the large holder can still vote.
+#[test]
+fn dust_voters_cannot_fill_the_cap_against_a_large_holder() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let proposer = mint_paced(&ctx, 1_000);
+    let large = mint_paced(&ctx, 10_000);
+    let mut dust: Vec<Address> = Vec::new(&env);
+    for _ in 0..100 {
+        dust.push_back(mint_paced(&ctx, 1));
+    }
+    let id = ctx
+        .client
+        .create_proposal(&proposer, &title(&env), &param_kind(1));
+    for voter in dust.iter() {
+        assert_eq!(
+            ctx.client.try_vote(&voter, &id, &false),
+            Err(Ok(contract_err(ContractError::VoteWeightTooLow)))
+        );
+    }
+    ctx.client.vote(&large, &id, &true);
+    let votes = ctx.client.get_votes(&id);
+    assert_eq!(votes.len(), 1);
+    assert_eq!(votes.get(0).unwrap().voter, large);
+    assert_eq!(ctx.client.get_proposal(&id).votes_for, 10_000);
+}
+
+/// Issue #2111: a vote refreshes the instance TTL, so governance state stays readable
+/// past the TTL that `initialize` originally granted.
+#[test]
+fn vote_keeps_instance_state_alive_past_the_original_ttl() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let a = holder(&ctx, 100);
+    let _b = holder(&ctx, 100);
+    let id = ctx.client.create_proposal(&a, &title(&env), &param_kind(1));
+
+    // Just inside the TTL granted at initialization, then vote to refresh it.
+    env.ledger()
+        .with_mut(|li| li.sequence_number += shared::TTL_TARGET - 20_000);
+    ctx.client.vote(&a, &id, &true);
+
+    // Past the original expiry. The vote's refresh keeps the instance live.
+    env.ledger()
+        .with_mut(|li| li.sequence_number += shared::TTL_TARGET - 20_000);
+    assert_eq!(ctx.client.get_config(), config());
+    assert_eq!(ctx.client.get_total_shares(), 200);
+    assert_eq!(ctx.client.get_treasury_balance(), 0);
+}
+
 #[test]
 fn funding_grant_debits_treasury_and_checks_budget_at_execution() {
     let env = Env::default();
@@ -589,6 +838,98 @@ fn execution_waits_for_delay_after_finalization() {
     assert_eq!(
         ctx.client.get_parameter(&symbol_short!("FEE_BPS")),
         Some(25)
+    );
+}
+
+#[test]
+fn passed_proposal_expires_after_execution_window() {
+    const DELAY: u64 = 500;
+    const WINDOW: u64 = 300;
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|li| li.timestamp = T0);
+    let admin = Address::generate(&env);
+    let id_contract = env.register(Governance, ());
+    let client = GovernanceClient::new(&env, &id_contract);
+    let mut cfg = config();
+    cfg.execution_delay_secs = DELAY;
+    cfg.execution_window_secs = WINDOW;
+    client.initialize(&admin, &cfg);
+    let ctx = Ctx {
+        env: &env,
+        client,
+        admin,
+        token: Address::generate(&env),
+    };
+
+    let a = holder(&ctx, 100);
+    let id = ctx
+        .client
+        .create_proposal(&a, &title(&env), &param_kind(25));
+    ctx.client.vote(&a, &id, &true);
+    at(&env, T0 + PERIOD);
+    assert_eq!(ctx.client.finalize_proposal(&id), ProposalStatus::Passed);
+    let expires_at = T0 + PERIOD + DELAY + WINDOW;
+
+    // The last second of the window still allows execution.
+    at(&env, expires_at - 1);
+    ctx.client.execute_proposal(&id);
+    assert_eq!(
+        ctx.client.get_parameter(&symbol_short!("FEE_BPS")),
+        Some(25)
+    );
+    assert_eq!(
+        ctx.client.get_proposal(&id).status,
+        ProposalStatus::Executed
+    );
+}
+
+#[test]
+fn execution_after_window_fails_with_proposal_expired() {
+    const DELAY: u64 = 500;
+    const WINDOW: u64 = 300;
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|li| li.timestamp = T0);
+    let admin = Address::generate(&env);
+    let id_contract = env.register(Governance, ());
+    let client = GovernanceClient::new(&env, &id_contract);
+    let mut cfg = config();
+    cfg.execution_delay_secs = DELAY;
+    cfg.execution_window_secs = WINDOW;
+    client.initialize(&admin, &cfg);
+    let ctx = Ctx {
+        env: &env,
+        client,
+        admin,
+        token: Address::generate(&env),
+    };
+
+    let a = holder(&ctx, 100);
+    let id = ctx
+        .client
+        .create_proposal(&a, &title(&env), &param_kind(25));
+    ctx.client.vote(&a, &id, &true);
+    at(&env, T0 + PERIOD);
+    assert_eq!(ctx.client.finalize_proposal(&id), ProposalStatus::Passed);
+
+    // Exactly at the end of the window, the proposal has expired.
+    let expires_at = T0 + PERIOD + DELAY + WINDOW;
+    at(&env, expires_at);
+    assert_eq!(
+        ctx.client.try_execute_proposal(&id),
+        Err(Ok(contract_err(ContractError::ProposalExpired)))
+    );
+    // Later attempts also fail, and the parameter is never applied.
+    at(&env, expires_at + 10_000);
+    assert_eq!(
+        ctx.client.try_execute_proposal(&id),
+        Err(Ok(contract_err(ContractError::ProposalExpired)))
+    );
+    assert_eq!(ctx.client.get_parameter(&symbol_short!("FEE_BPS")), None);
+    assert_eq!(
+        ctx.client.get_proposal(&id).status,
+        ProposalStatus::Passed
     );
 }
 
@@ -1041,6 +1382,14 @@ fn config_proposal_rejects_invalid_settings() {
     assert_eq!(
         ctx.client
             .try_create_proposal(&a, &title(&env), &ProposalKind::Config(over_quorum)),
+        Err(Ok(contract_err(ContractError::InvalidConfig)))
+    );
+
+    let mut zero_window = config();
+    zero_window.execution_window_secs = 0;
+    assert_eq!(
+        ctx.client
+            .try_create_proposal(&a, &title(&env), &ProposalKind::Config(zero_window)),
         Err(Ok(contract_err(ContractError::InvalidConfig)))
     );
 
