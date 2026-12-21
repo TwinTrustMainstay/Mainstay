@@ -101,6 +101,36 @@ is no longer held by an attacker and that the signing proxy has been rebuilt. Se
 the closed window covers that span. Then call `reactivate_authority` with a new `valid_until`.
 If the key cannot be trusted at all, register a new key with `add_authority` instead.
 
+## Storage lifetime
+
+Soroban archives a storage entry once its TTL runs out, so each entry type has its own
+lifetime. Every write extends the TTL of the entries it touches.
+
+| Entry | Written by | Lifetime |
+|-------|-----------|----------|
+| Instance config (admin, `RecordValidity`, grace period) | every state-changing call | Extended to the largest TTL the network allows. |
+| Authority | `add_authority`, `renew_authority`, `revoke_authority`, and `submit_timestamp` / `renew_timestamp` when they use it | Extended to the largest TTL the network allows. |
+| Authority history | every authority change | Extended to the largest TTL the network allows. |
+| Record | `submit_timestamp`, `renew_timestamp` | Until `expires_at` + grace period. |
+| Pruned tombstone | `prune_record` | Largest TTL the network allows. |
+
+- **Network cap.** Each extension requests at most `MAX_ENTRY_TTL_LEDGERS` ledgers, and
+  the network clamps it to its own maximum. An entry that is never written and never
+  refreshed still lapses after that maximum. A record with a five-year validity
+  therefore needs `refresh_record_ttl` at least once per network maximum (about one year
+  at the default ceiling) until it becomes prunable.
+- **Refresh.** `refresh_record_ttl(record_id)` and `refresh_authority_ttl(key)` extend
+  an entry without changing it. Anyone may call them. Use them to keep long-lived
+  records and rarely used keys readable.
+- **Grace period.** Records remain readable for `get_prune_grace()` seconds after they
+  expire (default 1 year, admin-set between 30 days and the maximum validity). They
+  cannot be renewed during that time.
+- **Pruning.** Once `expires_at` + grace has passed, anyone may call `prune_record`.
+  It removes the record and stores a tombstone, so the same `record_id` cannot be
+  attested again. Pruned records no longer verify, so their id is retired permanently.
+- **Authority history.** Stays in storage with the same lifetime as authorities. It is
+  still capped at `MAX_HISTORY_ENTRIES`.
+
 ## Limits
 
 - The TSA's honesty and key security are the root of trust. A compromised key can

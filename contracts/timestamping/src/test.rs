@@ -1,12 +1,13 @@
 extern crate std;
 
 use crate::{
-    ContractError, Timestamping, TimestampingClient, DEFAULT_MAX_AUTHORITY_TERM_SECS,
-    DEFAULT_RECORD_VALIDITY_SECS, MAX_AUTHORITY_TERM_SECS, MAX_CLOCK_SKEW_SECS,
-    MAX_HISTORY_ENTRIES, MAX_RENEWALS_PER_RECORD, MIN_AUTHORITY_TERM_SECS, RENEWAL_DOMAIN,
-    TSA_DOMAIN,
+    ContractError, DataKey, Timestamping, TimestampingClient, DEFAULT_MAX_AUTHORITY_TERM_SECS,
+    DEFAULT_PRUNE_GRACE_SECS, DEFAULT_RECORD_VALIDITY_SECS, MAX_AUTHORITY_TERM_SECS,
+    MAX_CLOCK_SKEW_SECS, MAX_HISTORY_ENTRIES, MAX_PRUNE_GRACE_SECS, MAX_RENEWALS_PER_RECORD,
+    MIN_AUTHORITY_TERM_SECS, MIN_PRUNE_GRACE_SECS, RENEWAL_DOMAIN, TSA_DOMAIN, TTL_TARGET,
 };
 use ed25519_dalek::{Signer, SigningKey};
+use soroban_sdk::testutils::storage::Persistent as _;
 use soroban_sdk::testutils::{Address as _, Ledger};
 use soroban_sdk::{symbol_short, Address, BytesN, Env};
 
@@ -765,6 +766,115 @@ fn invalid_signature_returns_contract_error_not_host_panic() {
 
     // The rejected attestation must not leave a record behind.
     assert!(client.try_get_timestamped_record(&9).is_err());
+}
+
+/// Issue #2109: a record and its authority must outlive the default 30-day
+/// persistent TTL. Records are valid for years, so a short TTL would archive them
+/// while they are still meant to be verifiable.
+#[test]
+fn records_and_authorities_outlive_the_default_ttl() {
+    let c = setup();
+    let client = TimestampingClient::new(&c.env, &c.id);
+    let hash = [9u8; 32];
+    let ts = NOW - 60;
+    let sig = sign(&c.tsa, &c.env, TSA_DOMAIN, 42, &hash, ts);
+    client.submit_timestamp(
+        &42,
+        &BytesN::from_array(&c.env, &hash),
+        &ts,
+        &c.tsa_pub,
+        &sig,
+    );
+
+    let (record_ttl, authority_ttl) = c.env.as_contract(&c.id, || {
+        (
+            c.env.storage().persistent().get_ttl(&DataKey::Record(42)),
+            c.env
+                .storage()
+                .persistent()
+                .get_ttl(&DataKey::Authority(c.tsa_pub.clone())),
+        )
+    });
+    assert!(
+        record_ttl > TTL_TARGET,
+        "record TTL {record_ttl} is within the default window"
+    );
+    assert!(
+        authority_ttl > TTL_TARGET,
+        "authority TTL {authority_ttl} is within the default window"
+    );
+
+    // Move the ledger well past the default window. Both entries must still be readable.
+    c.env.ledger().with_mut(|l| l.sequence_number += 1_000_000);
+    assert_eq!(client.get_timestamped_record(&42).created_at, ts);
+    assert_eq!(
+        client.get_authority(&c.tsa_pub).valid_until,
+        NOW + TEN_YEARS
+    );
+    client.refresh_record_ttl(&42);
+    client.refresh_authority_ttl(&c.tsa_pub);
+}
+
+/// Issue #2109: pruning is refused during validity and the grace period. Once it
+/// is allowed, the record is removed and its id cannot be attested again.
+#[test]
+fn pruning_waits_for_grace_and_retires_the_record_id() {
+    let c = setup();
+    let client = TimestampingClient::new(&c.env, &c.id);
+    client.set_record_validity(&c.admin, &ONE_YEAR);
+    let hash = [3u8; 32];
+    let hash_b = BytesN::from_array(&c.env, &hash);
+    let ts = NOW - 60;
+    let sig = sign(&c.tsa, &c.env, TSA_DOMAIN, 42, &hash, ts);
+    client.submit_timestamp(&42, &hash_b, &ts, &c.tsa_pub, &sig);
+    let prunable_at = ts + ONE_YEAR + DEFAULT_PRUNE_GRACE_SECS;
+
+    // Still valid, then expired but inside the grace period: both refuse to prune.
+    for at in [ts + ONE_YEAR - 1, prunable_at - 1] {
+        c.env.ledger().with_mut(|l| l.timestamp = at);
+        assert_eq!(
+            client.try_prune_record(&42),
+            Err(Ok(ContractError::RecordNotPrunable))
+        );
+    }
+
+    c.env.ledger().with_mut(|l| l.timestamp = prunable_at);
+    client.prune_record(&42);
+    assert_eq!(
+        client.try_get_timestamped_record(&42),
+        Err(Ok(ContractError::RecordNotFound))
+    );
+    assert_eq!(
+        client.try_submit_timestamp(&42, &hash_b, &ts, &c.tsa_pub, &sig),
+        Err(Ok(ContractError::RecordExists)),
+        "a pruned record id was attested again"
+    );
+}
+
+/// Issue #2109: the grace period is admin-only and bounded.
+#[test]
+fn prune_grace_is_admin_only_and_bounded() {
+    let c = setup();
+    let client = TimestampingClient::new(&c.env, &c.id);
+    assert_eq!(client.get_prune_grace(), DEFAULT_PRUNE_GRACE_SECS);
+
+    assert_eq!(
+        client.try_set_prune_grace(&c.admin, &(MIN_PRUNE_GRACE_SECS - 1)),
+        Err(Ok(ContractError::InvalidGrace))
+    );
+    assert_eq!(
+        client.try_set_prune_grace(&c.admin, &(MAX_PRUNE_GRACE_SECS + 1)),
+        Err(Ok(ContractError::InvalidGrace))
+    );
+
+    let other = Address::generate(&c.env);
+    assert_eq!(
+        client.try_set_prune_grace(&other, &MIN_PRUNE_GRACE_SECS),
+        Err(Ok(ContractError::UnauthorizedAdmin))
+    );
+
+    client.set_prune_grace(&c.admin, &(2 * MIN_PRUNE_GRACE_SECS));
+    assert_eq!(client.get_prune_grace(), 2 * MIN_PRUNE_GRACE_SECS);
 }
 
 /// Issue #2100: a creation signature with one flipped bit is rejected with

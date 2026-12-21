@@ -403,6 +403,7 @@ The `governance` contract implements voting shares, proposals, quorum-based voti
 | 21 | `ExecutionDelayActive` | `execution_delay_secs` has not elapsed since the proposal was finalized. |
 | 22 | `MintCapExceeded` | `mint_shares` would push the current one-day epoch past its cap. The cap is 10% of supply at the epoch's first mint, with a floor of 1,000 shares. |
 | 23 | `ProposalExpired` | The passed proposal was not executed within `execution_window_secs` after its execution delay ended. The proposal stays `Passed` and can no longer be executed. Create a new proposal to apply the change. |
+| 24 | `VoteWeightTooLow` | The voter's weight is below 0.01% (`MIN_VOTE_WEIGHT_BPS` = 1 bps) of total shares at proposal creation. Such votes cannot take one of the 500 vote slots. |
 
 
 | `InsufficientShares` | Ask an admin to mint shares, or acquire them with `transfer_shares`. Proposals need at least `min_proposal_shares`. |
@@ -414,7 +415,7 @@ The `governance` contract implements voting shares, proposals, quorum-based voti
 | 5 | `AuthorityAlreadyExists` | An authority with this key is already registered, including a revoked one. |
 | 6 | `AuthorityRevoked` | The authority is revoked and the attested time is at or after its `revoked_at`. Times before `revoked_at` are still accepted. |
 | 7 | `AuthorityExpired` | The attested time is past the authority's validity window. |
-| 8 | `RecordExists` | A timestamp is already recorded for this record id. |
+| 8 | `RecordExists` | A timestamp is already recorded for this record id, or the id was pruned and cannot be reused. |
 | 9 | `RecordNotFound` | No timestamp record exists for this id. |
 | 10 | `FutureTimestamp` | The attested time is more than `MAX_CLOCK_SKEW_SECS` (300 s) ahead of the ledger clock. |
 | 11 | `StaleRenewal` | A renewal's time is not later than the record's latest timestamp. |
@@ -431,6 +432,8 @@ The `governance` contract implements voting shares, proposals, quorum-based voti
 | 22 | `RenewalLimitReached` | The record already has `MAX_RENEWALS_PER_RECORD` (100) renewals. |
 | 23 | `AuthorityTermTooLong` | `renew_authority` asked for a `valid_until` further from now than the maximum authority term (default 10 years). |
 | 24 | `InvalidAuthorityTerm` | The maximum authority term is outside the allowed range (1 to 20 years). |
+| 25 | `RecordNotPrunable` | `prune_record` was called before the record's validity and grace period (`expires_at` + grace) had both passed. |
+| 26 | `InvalidGrace` | The grace period is outside the allowed range (30 days to the maximum validity period). |
 
 
 - **`AuthorityExpired`** – the TSA key's window has ended. Renew the authority (`renew_authority`) or use a current key.

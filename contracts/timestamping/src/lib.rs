@@ -17,6 +17,10 @@
 //!   and exposed by `get_renewal_history`, so the full chain stays provable.
 //! * **Revocation.** If an authority is revoked, timestamps it issued at or
 //!   after the revocation time are no longer valid.
+//! * **Storage lifetime.** Every write extends the TTL of the entry it touches.
+//!   A record stays in storage until its expiry plus a grace period, after which
+//!   anyone may call `prune_record`. Authorities and history are kept as long as
+//!   the network allows. See `docs/timestamping.md#storage-lifetime`.
 //!
 //! Integration with an external TSA runs off-chain. A relayer obtains the
 //! authority's signed attestation (for example, by wrapping an RFC 3161 token
@@ -49,6 +53,22 @@ pub const MAX_CLOCK_SKEW_SECS: u64 = 300;
 /// is dropped. Every change is also emitted as an event, so the complete audit
 /// trail remains available off-chain.
 pub const MAX_HISTORY_ENTRIES: u32 = 200;
+/// Default grace period after a record expires (1 year). During the grace period the
+/// record is still readable for audit but can no longer be renewed.
+pub const DEFAULT_PRUNE_GRACE_SECS: u64 = 365 * 24 * 60 * 60;
+/// Shortest grace period an admin may set (30 days).
+pub const MIN_PRUNE_GRACE_SECS: u64 = 30 * 24 * 60 * 60;
+/// Longest grace period an admin may set.
+pub const MAX_PRUNE_GRACE_SECS: u64 = MAX_RECORD_VALIDITY_SECS;
+/// Ledgers of remaining TTL below which an entry is extended (15 days at 5 s/ledger).
+const TTL_THRESHOLD: u32 = 259_200;
+/// Seconds per ledger, used to turn a deadline into a TTL in ledgers.
+const SECS_PER_LEDGER: u64 = 5;
+/// Largest TTL requested for one entry (about one year at 5 s/ledger). Networks clamp
+/// extensions to their own maximum, so this is a ceiling, not a guarantee.
+pub const MAX_ENTRY_TTL_LEDGERS: u32 = 6_312_000;
+/// Smallest TTL requested on any write (30 days at 5 s/ledger).
+const TTL_TARGET: u32 = 518_400;
 /// Renewals kept per record. Once a record has this many, further renewals are rejected.
 pub const MAX_RENEWALS_PER_RECORD: u32 = 100;
 /// Default longest term an authority may be extended to, measured from the ledger time of the change (10 years).
@@ -59,12 +79,6 @@ pub const MIN_AUTHORITY_TERM_SECS: u64 = 365 * 24 * 60 * 60;
 pub const MAX_AUTHORITY_TERM_SECS: u64 = 20 * 365 * 24 * 60 * 60;
 /// Longest signed attestation message: the longest domain tag plus `record_id`, `record_hash` and `timestamp`.
 const MAX_MESSAGE_LEN: usize = 128;
-/// Approximate ledgers per day at the ~5 s ledger close time.
-const LEDGERS_PER_DAY: u32 = 17_280;
-/// Instance storage is extended once its remaining TTL drops below this (7 days).
-const INSTANCE_TTL_THRESHOLD: u32 = 7 * LEDGERS_PER_DAY;
-/// Instance storage TTL after each extension (30 days).
-const INSTANCE_TTL_EXTEND_TO: u32 = 30 * LEDGERS_PER_DAY;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -81,7 +95,7 @@ pub enum ContractError {
     AuthorityRevoked = 6,
     /// The attestation's time is past the authority's validity window.
     AuthorityExpired = 7,
-    /// A timestamp is already recorded for this record id.
+    /// A timestamp is already recorded for this record id, or the id was pruned and cannot be reused.
     RecordExists = 8,
     RecordNotFound = 9,
     /// The attested time is further ahead of the ledger clock than `MAX_CLOCK_SKEW_SECS`.
@@ -117,6 +131,10 @@ pub enum ContractError {
     AuthorityTermTooLong = 23,
     /// The configured maximum authority term is outside the allowed bounds.
     InvalidAuthorityTerm = 24,
+    /// The record is still inside its validity period or its grace period, so it cannot be pruned.
+    RecordNotPrunable = 25,
+    /// The grace period is outside the allowed bounds.
+    InvalidGrace = 26,
 }
 
 #[contracttype]
@@ -189,17 +207,13 @@ enum DataKey {
     Authority(BytesN<32>),
     History,
     Record(u64),
+    /// Admin-set grace period, in seconds, after a record expires before it can be pruned.
+    GracePeriod,
+    /// Tombstone left by `prune_record`, so a pruned record id cannot be attested again.
+    Pruned(u64),
     Renewals(u64),
     /// Closed revoked periods of an authority, recorded when it is reinstated.
     Reinstated(BytesN<32>),
-}
-
-/// Keeps instance storage (admin, record validity) alive. Called on admin writes
-/// and on submissions, so the stored validity cannot expire while the contract is in use.
-fn bump_instance(env: &Env) {
-    env.storage()
-        .instance()
-        .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
 }
 
 fn require_admin(env: &Env, admin: &Address) -> Result<(), ContractError> {
@@ -224,6 +238,38 @@ fn record_validity(env: &Env) -> Result<u64, ContractError> {
         .instance()
         .get(&DataKey::RecordValidity)
         .ok_or(ContractError::RecordValidityMissing)
+}
+
+/// Grace period after expiry before a record may be pruned.
+fn prune_grace(env: &Env) -> u64 {
+    env.storage()
+        .instance()
+        .get(&DataKey::GracePeriod)
+        .unwrap_or(DEFAULT_PRUNE_GRACE_SECS)
+}
+
+/// Ledgers to request so an entry stays live until `deadline` (a ledger timestamp).
+/// Never below `TTL_TARGET`. Passing `u64::MAX` asks for the largest TTL allowed.
+fn ttl_until(env: &Env, deadline: u64) -> u32 {
+    let remaining = deadline.saturating_sub(env.ledger().timestamp());
+    let ledgers = remaining
+        .div_ceil(SECS_PER_LEDGER)
+        .min(MAX_ENTRY_TTL_LEDGERS as u64) as u32;
+    ledgers.max(TTL_TARGET)
+}
+
+/// Extends a persistent entry so it stays live until `deadline`. Call after writing it.
+fn bump_key(env: &Env, key: &DataKey, deadline: u64) {
+    env.storage()
+        .persistent()
+        .extend_ttl(key, TTL_THRESHOLD, ttl_until(env, deadline));
+}
+
+/// Keeps instance storage (admin, validity, grace period) live as long as the network allows.
+fn bump_instance(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(TTL_THRESHOLD, ttl_until(env, u64::MAX));
 }
 
 fn load_authority(env: &Env, key: &BytesN<32>) -> Result<Authority, ContractError> {
@@ -254,6 +300,7 @@ fn append_history(env: &Env, event: AuthorityEvent) {
     }
     history.push_back(event);
     env.storage().persistent().set(&DataKey::History, &history);
+    bump_key(env, &DataKey::History, u64::MAX);
 }
 
 /// An all-zero hash is a placeholder that could stand for any content.
@@ -388,6 +435,7 @@ impl Timestamping {
         env.storage()
             .instance()
             .set(&DataKey::RecordValidity, &secs);
+        bump_instance(&env);
         Ok(())
     }
 
@@ -395,6 +443,22 @@ impl Timestamping {
     /// `RecordValidityMissing` if it is no longer stored.
     pub fn get_record_validity(env: Env) -> Result<u64, ContractError> {
         record_validity(&env)
+    }
+
+    /// Sets the grace period after a record expires before `prune_record` may remove it.
+    /// Admin only.
+    pub fn set_prune_grace(env: Env, admin: Address, secs: u64) -> Result<(), ContractError> {
+        require_admin(&env, &admin)?;
+        if !(MIN_PRUNE_GRACE_SECS..=MAX_PRUNE_GRACE_SECS).contains(&secs) {
+            return Err(ContractError::InvalidGrace);
+        }
+        env.storage().instance().set(&DataKey::GracePeriod, &secs);
+        bump_instance(&env);
+        Ok(())
+    }
+
+    pub fn get_prune_grace(env: Env) -> u64 {
+        prune_grace(&env)
     }
 
     /// Registers a TSA Ed25519 key valid until `valid_until`. Admin only.
@@ -421,6 +485,8 @@ impl Timestamping {
             revoked_at: None,
         };
         env.storage().persistent().set(&key_id, &authority);
+        bump_key(&env, &key_id, u64::MAX);
+        bump_instance(&env);
         append_history(
             &env,
             AuthorityEvent {
@@ -457,6 +523,8 @@ impl Timestamping {
         env.storage()
             .persistent()
             .set(&DataKey::Authority(key.clone()), &authority);
+        bump_key(&env, &DataKey::Authority(key.clone()), u64::MAX);
+        bump_instance(&env);
         append_history(
             &env,
             AuthorityEvent {
@@ -493,6 +561,8 @@ impl Timestamping {
         env.storage()
             .persistent()
             .set(&DataKey::Authority(key.clone()), &authority);
+        bump_key(&env, &DataKey::Authority(key.clone()), u64::MAX);
+        bump_instance(&env);
         append_history(
             &env,
             AuthorityEvent {
@@ -563,6 +633,14 @@ impl Timestamping {
         load_authority(&env, &key)
     }
 
+    /// Extends an authority's lifetime without changing it, so a key that is rarely
+    /// written to does not lapse. Anyone may call it.
+    pub fn refresh_authority_ttl(env: Env, key: BytesN<32>) -> Result<(), ContractError> {
+        load_authority(&env, &key)?;
+        bump_key(&env, &DataKey::Authority(key), u64::MAX);
+        Ok(())
+    }
+
     /// Most recent authority changes, oldest first. Holds at most `MAX_HISTORY_ENTRIES`
     /// entries. Older changes are also emitted as events.
     pub fn get_authority_history(env: Env) -> Vec<AuthorityEvent> {
@@ -588,7 +666,10 @@ impl Timestamping {
             return Err(ContractError::InvalidRecordHash);
         }
         let record_key = DataKey::Record(record_id);
-        if env.storage().persistent().has(&record_key) {
+        let pruned_key = DataKey::Pruned(record_id);
+        if env.storage().persistent().has(&record_key)
+            || env.storage().persistent().has(&pruned_key)
+        {
             return Err(ContractError::RecordExists);
         }
         let auth = load_authority(&env, &authority)?;
@@ -602,6 +683,7 @@ impl Timestamping {
         let validity = record_validity(&env)?;
         bump_instance(&env);
 
+        bump_key(&env, &DataKey::Authority(authority.clone()), u64::MAX);
         let record = TimestampedRecord {
             record_id,
             record_hash,
@@ -614,6 +696,12 @@ impl Timestamping {
             expires_at: timestamp + validity,
         };
         env.storage().persistent().set(&record_key, &record);
+        bump_key(
+            &env,
+            &record_key,
+            record.expires_at.saturating_add(prune_grace(&env)),
+        );
+        bump_instance(&env);
         env.events()
             .publish((symbol_short!("TS_NEW"), record_id), timestamp);
         Ok(())
@@ -673,7 +761,7 @@ impl Timestamping {
         bump_instance(&env);
 
         renewals.push_back(RenewalEntry {
-            authority,
+            authority: authority.clone(),
             timestamp,
             signature: signature.clone(),
             recorded_at: now,
@@ -685,8 +773,59 @@ impl Timestamping {
         record.renewal_signature = Some(signature);
         record.expires_at = timestamp + validity;
         env.storage().persistent().set(&record_key, &record);
+        bump_key(&env, &DataKey::Authority(authority.clone()), u64::MAX);
+        bump_key(
+            &env,
+            &record_key,
+            record.expires_at.saturating_add(prune_grace(&env)),
+        );
+        bump_instance(&env);
         env.events()
             .publish((symbol_short!("TS_REN"), record_id), timestamp);
+        Ok(())
+    }
+
+    /// Removes a record once its validity plus the grace period has passed, and leaves
+    /// a tombstone so the id cannot be attested again. Anyone may call it.
+    ///
+    /// # Errors
+    /// - [`ContractError::RecordNotFound`] if the record is not stored
+    /// - [`ContractError::RecordNotPrunable`] if `expires_at + grace` has not passed
+    pub fn prune_record(env: Env, record_id: u64) -> Result<(), ContractError> {
+        bump_instance(&env);
+        let record_key = DataKey::Record(record_id);
+        let record: TimestampedRecord = env
+            .storage()
+            .persistent()
+            .get(&record_key)
+            .ok_or(ContractError::RecordNotFound)?;
+        let prunable_at = record.expires_at.saturating_add(prune_grace(&env));
+        if env.ledger().timestamp() < prunable_at {
+            return Err(ContractError::RecordNotPrunable);
+        }
+        env.storage().persistent().remove(&record_key);
+        let pruned_key = DataKey::Pruned(record_id);
+        env.storage().persistent().set(&pruned_key, &true);
+        bump_key(&env, &pruned_key, u64::MAX);
+        env.events()
+            .publish((symbol_short!("TS_PRUNE"), record_id), record.expires_at);
+        Ok(())
+    }
+
+    /// Extends a stored record's lifetime to its expiry plus the grace period, without
+    /// changing it. Anyone may call it, so a record that nobody renews stays readable
+    /// until it becomes prunable.
+    pub fn refresh_record_ttl(env: Env, record_id: u64) -> Result<(), ContractError> {
+        let record: TimestampedRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Record(record_id))
+            .ok_or(ContractError::RecordNotFound)?;
+        bump_key(
+            &env,
+            &DataKey::Record(record_id),
+            record.expires_at.saturating_add(prune_grace(&env)),
+        );
         Ok(())
     }
 

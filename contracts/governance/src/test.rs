@@ -44,6 +44,23 @@ fn holder(ctx: &Ctx, shares: u64) -> Address {
     addr
 }
 
+/// Mints shares to a fresh holder while respecting the per-epoch mint cap: each
+/// chunk is at most the 1,000-share floor, and the epoch advances after every mint.
+fn mint_paced(ctx: &Ctx, shares: u64) -> Address {
+    let addr = Address::generate(ctx.env);
+    let mut left = shares;
+    while left > 0 {
+        let chunk = left.min(1_000);
+        ctx.client.mint_shares(&ctx.admin, &addr, &chunk);
+        left -= chunk;
+        ctx.env
+            .ledger()
+            .with_mut(|li| li.timestamp += MINT_EPOCH_SECS);
+    }
+    next_ledger(ctx.env);
+    addr
+}
+
 fn next_ledger(env: &Env) {
     env.ledger()
         .with_mut(|li| li.sequence_number += 1);
@@ -616,6 +633,57 @@ fn vote_cap_is_enforced() {
         ctx.client.try_vote(&extra, &id, &true),
         Err(Ok(contract_err(ContractError::TooManyVotes)))
     );
+}
+
+/// Issue #2110: 100 dust voters must not fill the cap against a large holder. Each
+/// dust vote is rejected before it takes a slot, so the large holder can still vote.
+#[test]
+fn dust_voters_cannot_fill_the_cap_against_a_large_holder() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let proposer = mint_paced(&ctx, 1_000);
+    let large = mint_paced(&ctx, 10_000);
+    let mut dust: Vec<Address> = Vec::new(&env);
+    for _ in 0..100 {
+        dust.push_back(mint_paced(&ctx, 1));
+    }
+    let id = ctx
+        .client
+        .create_proposal(&proposer, &title(&env), &param_kind(1));
+    for voter in dust.iter() {
+        assert_eq!(
+            ctx.client.try_vote(&voter, &id, &false),
+            Err(Ok(contract_err(ContractError::VoteWeightTooLow)))
+        );
+    }
+    ctx.client.vote(&large, &id, &true);
+    let votes = ctx.client.get_votes(&id);
+    assert_eq!(votes.len(), 1);
+    assert_eq!(votes.get(0).unwrap().voter, large);
+    assert_eq!(ctx.client.get_proposal(&id).votes_for, 10_000);
+}
+
+/// Issue #2111: a vote refreshes the instance TTL, so governance state stays readable
+/// past the TTL that `initialize` originally granted.
+#[test]
+fn vote_keeps_instance_state_alive_past_the_original_ttl() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let a = holder(&ctx, 100);
+    let _b = holder(&ctx, 100);
+    let id = ctx.client.create_proposal(&a, &title(&env), &param_kind(1));
+
+    // Just inside the TTL granted at initialization, then vote to refresh it.
+    env.ledger()
+        .with_mut(|li| li.sequence_number += shared::TTL_TARGET - 20_000);
+    ctx.client.vote(&a, &id, &true);
+
+    // Past the original expiry. The vote's refresh keeps the instance live.
+    env.ledger()
+        .with_mut(|li| li.sequence_number += shared::TTL_TARGET - 20_000);
+    assert_eq!(ctx.client.get_config(), config());
+    assert_eq!(ctx.client.get_total_shares(), 200);
+    assert_eq!(ctx.client.get_treasury_balance(), 0);
 }
 
 #[test]

@@ -41,6 +41,9 @@ pub const MAX_TITLE_LEN: u32 = 128;
 /// Bounds spam in persistent storage (issue #1952).
 pub const MAX_ACTIVE_PROPOSALS_PER_ADDRESS: u32 = 5;
 const BPS: u64 = 10_000;
+/// Smallest vote weight, in basis points of total shares at proposal creation, that may
+/// vote. Holders below it cannot take one of the `MAX_VOTES_PER_PROPOSAL` slots (issue #2110).
+pub const MIN_VOTE_WEIGHT_BPS: u64 = 1;
 /// Length of a share-minting epoch, in seconds (one day).
 pub const MINT_EPOCH_SECS: u64 = 86_400;
 /// Share minting per epoch is capped at this many bps of the supply at the start of the epoch.
@@ -123,6 +126,8 @@ pub enum ContractError {
     MintCapExceeded = 22,
     /// The execution window after the delay has closed. The proposal can no longer be executed.
     ProposalExpired = 23,
+    /// Vote weight is below `MIN_VOTE_WEIGHT_BPS` of total shares at proposal creation.
+    VoteWeightTooLow = 24,
 }
 
 /// Rejects governance settings that are out of range. Shared by `initialize`,
@@ -268,6 +273,14 @@ fn require_admin_auth(env: &Env, admin: &Address) {
     if require_admin(admin, &stored).is_err() {
         panic_with_error!(env, ContractError::UnauthorizedAdmin);
     }
+}
+
+/// Extends instance storage (config, totals, treasury) on every state change, so an
+/// unrefreshed TTL cannot archive governance state (issue #2111).
+fn bump_instance(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(shared::TTL_THRESHOLD, shared::TTL_TARGET);
 }
 
 fn load_config(env: &Env) -> GovernanceConfig {
@@ -527,6 +540,7 @@ impl Governance {
     /// - [`ContractError::MintCapExceeded`] if the epoch's remaining mint allowance is below `amount`
     pub fn mint_shares(env: Env, admin: Address, holder: Address, amount: u64) {
         require_admin_auth(&env, &admin);
+        bump_instance(&env);
         if amount == 0 {
             panic_with_error!(&env, ContractError::InvalidAmount);
         }
@@ -565,6 +579,7 @@ impl Governance {
     /// - [`ContractError::InsufficientShares`] if the sender holds fewer than `amount`
     pub fn transfer_shares(env: Env, from: Address, to: Address, amount: u64) {
         from.require_auth();
+        bump_instance(&env);
         if amount == 0 {
             panic_with_error!(&env, ContractError::InvalidAmount);
         }
@@ -603,6 +618,7 @@ impl Governance {
     ///   [`MAX_ACTIVE_PROPOSALS_PER_ADDRESS`] unfinalized proposals
     pub fn create_proposal(env: Env, proposer: Address, title: String, kind: ProposalKind) -> u64 {
         proposer.require_auth();
+        bump_instance(&env);
         let config = load_config(&env);
         // Eligibility uses the balance at the start of this ledger, not the live
         // balance, so shares borrowed and returned in the same ledger do not count (#2113).
@@ -686,9 +702,12 @@ impl Governance {
     /// - [`ContractError::VotingClosed`] if the proposal is not active or the period has ended
     /// - [`ContractError::InsufficientShares`] if the voter held no shares at proposal creation
     /// - [`ContractError::AlreadyVoted`] if the voter already voted on this proposal
+    /// - [`ContractError::VoteWeightTooLow`] if the weight is below [`MIN_VOTE_WEIGHT_BPS`]
+    ///   of total shares at creation. Such votes cannot take a slot under the vote cap.
     /// - [`ContractError::TooManyVotes`] if the proposal has reached its vote cap
     pub fn vote(env: Env, voter: Address, proposal_id: u64, support: bool) {
         voter.require_auth();
+        bump_instance(&env);
         let mut proposal = load_proposal(&env, proposal_id);
         let now = env.ledger().timestamp();
         if proposal.status != ProposalStatus::Active || now >= proposal.voting_ends_at {
@@ -697,6 +716,11 @@ impl Governance {
         let weight = balance_at(&env, &voter, proposal.snapshot_seq);
         if weight == 0 {
             panic_with_error!(&env, ContractError::InsufficientShares);
+        }
+        if (weight as u128) * (BPS as u128)
+            < (proposal.total_shares_snapshot as u128) * (MIN_VOTE_WEIGHT_BPS as u128)
+        {
+            panic_with_error!(&env, ContractError::VoteWeightTooLow);
         }
         let voted_key = DataKey::Voted(proposal_id, voter.clone());
         if env.storage().persistent().has(&voted_key) {
@@ -758,6 +782,7 @@ impl Governance {
     /// - [`ContractError::AlreadyFinalized`] if the outcome is already recorded
     /// - [`ContractError::VotingStillOpen`] if the voting period has not ended
     pub fn finalize_proposal(env: Env, proposal_id: u64) -> ProposalStatus {
+        bump_instance(&env);
         let mut proposal = load_proposal(&env, proposal_id);
         if proposal.status != ProposalStatus::Active {
             panic_with_error!(&env, ContractError::AlreadyFinalized);
@@ -793,6 +818,7 @@ impl Governance {
     /// For a funding grant this debits the treasury ledger and emits a `GOV_FUND`
     /// event with `(recipient, amount)`. It does not transfer tokens.
     pub fn execute_proposal(env: Env, proposal_id: u64) {
+        bump_instance(&env);
         let mut proposal = load_proposal(&env, proposal_id);
         if proposal.status == ProposalStatus::Executed {
             panic_with_error!(&env, ContractError::AlreadyExecuted);
@@ -853,6 +879,7 @@ impl Governance {
     /// - [`ContractError::InvalidAmount`] if `amount` is zero
     pub fn fund_treasury(env: Env, admin: Address, amount: u64) {
         require_admin_auth(&env, &admin);
+        bump_instance(&env);
         if amount == 0 {
             panic_with_error!(&env, ContractError::InvalidAmount);
         }
