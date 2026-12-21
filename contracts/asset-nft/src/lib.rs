@@ -21,6 +21,13 @@ use soroban_sdk::{
 /// so provenance beyond this limit is still recoverable from the event log (issue #1971).
 pub const MAX_HISTORY: u32 = 100;
 
+/// Highest collateral score an NFT may carry. Matches the lifecycle contract's cap, the source
+/// of truth for scores, so the NFT can never show a score the lifecycle cannot produce (#2136).
+pub const MAX_COLLATERAL_SCORE: u32 = 100;
+
+/// Longest metadata URI accepted by `mint` and `sync_metadata`, in bytes (#2136).
+pub const MAX_URI_LEN: u32 = 256;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -53,11 +60,23 @@ pub enum ContractError {
     Paused = 13,
     /// The NFT's asset is pledged as collateral under a lien in the asset registry (issue #1972).
     AssetLocked = 14,
+    /// The collateral score is above `MAX_COLLATERAL_SCORE` (issue #2136).
+    InvalidScore = 15,
+    /// The metadata URI is longer than `MAX_URI_LEN` bytes (issue #2136).
+    InvalidUri = 16,
+    /// The NFT already has an active listing. Cancel it before listing again (issue #2139).
+    AlreadyListed = 17,
+    /// The synced metadata is older than the maximum sync age, so the NFT cannot be bought
+    /// until the admin re-syncs it (issue #2145).
+    StaleMetadata = 18,
     /// The listing's expiry has passed; it can no longer be bought.
-    ListingExpired = 15,
+    ListingExpired = 19,
     /// An expiry must be set to a ledger time after the current one.
-    InvalidExpiry = 16,
+    InvalidExpiry = 20,
 }
+
+/// Default maximum age of synced metadata before it is treated as stale: 30 days.
+pub const DEFAULT_MAX_SYNC_AGE_SECS: u64 = 30 * 24 * 60 * 60;
 
 /// The slice of the asset registry this contract depends on.
 ///
@@ -88,6 +107,12 @@ pub struct AssetToken {
     pub maintenance_count: u32,
     /// Ledger timestamp of the last metadata sync.
     pub synced_at: u64,
+    /// True when `synced_at` is older than the configured maximum sync age. Computed by
+    /// `get_token` at read time; always stored as `false` (issue #2145).
+    pub stale: bool,
+    /// Resale royalty in basis points, fixed when the NFT is minted. Later changes to the
+    /// contract-wide rate do not apply to this token (issue #2137).
+    pub royalty_bps: u32,
 }
 
 #[contracttype]
@@ -126,8 +151,11 @@ pub enum DataKey {
     AssetRegistry,
     /// Original minter of a token, paid royalties on resales.
     Creator(u64),
-    /// Royalty on resales, in basis points. Stored in instance storage.
+    /// Royalty applied to NFTs minted from now on, in basis points. Stored in instance storage.
+    /// Existing tokens keep the rate they were minted with (issue #2137).
     RoyaltyBps,
+    /// Maximum age of synced metadata in seconds; `0` disables the staleness check.
+    MaxSyncAge,
 }
 
 #[contract]
@@ -186,9 +214,13 @@ fn create_listing(env: &Env, owner: Address, token_id: u64, price: i128, expires
     if token.owner != owner {
         panic_with_error!(env, ContractError::NotTokenOwner);
     }
+    // Replacing a listing would change the price under a buyer who is reading it (#2139).
+    let key = DataKey::Listing(token_id);
+    if env.storage().persistent().has(&key) {
+        panic_with_error!(env, ContractError::AlreadyListed);
+    }
     ensure_asset_unlocked(env, token.asset_id);
 
-    let key = DataKey::Listing(token_id);
     env.storage().persistent().set(
         &key,
         &Listing {
@@ -201,6 +233,43 @@ fn create_listing(env: &Env, owner: Address, token_id: u64, price: i128, expires
     extend_persistent_ttl(env, key);
     env.events()
         .publish((symbol_short!("nft_list"),), (token_id, owner, price));
+}
+
+fn max_sync_age(env: &Env) -> u64 {
+    env.storage()
+        .instance()
+        .get(&DataKey::MaxSyncAge)
+        .unwrap_or(DEFAULT_MAX_SYNC_AGE_SECS)
+}
+
+/// Whether metadata synced at `synced_at` is older than the maximum sync age (issue #2145).
+fn is_stale(env: &Env, synced_at: u64) -> bool {
+    let max_age = max_sync_age(env);
+    max_age > 0 && env.ledger().timestamp().saturating_sub(synced_at) > max_age
+}
+
+/// Rejects metadata that the source of truth cannot produce: an out-of-range score or an
+/// unbounded URI (issue #2136).
+fn validate_metadata(env: &Env, uri: &String, collateral_score: u32) {
+    if collateral_score > MAX_COLLATERAL_SCORE {
+        panic_with_error!(env, ContractError::InvalidScore);
+    }
+    if uri.len() > MAX_URI_LEN {
+        panic_with_error!(env, ContractError::InvalidUri);
+    }
+}
+
+/// Creator royalty on a sale at `price`, in payment-token units: `price * bps / 10_000`,
+/// rounded **up** to the next unit (issue #2138). A royalty-bearing sale therefore never pays
+/// the creator zero, and the royalty cannot exceed `price` because `bps <= 10_000`.
+fn royalty_for(env: &Env, price: i128, bps: u32) -> i128 {
+    let product = price
+        .checked_mul(bps as i128)
+        .unwrap_or_else(|| panic_with_error!(env, ContractError::InvalidPrice));
+    product
+        .checked_add(9_999)
+        .unwrap_or_else(|| panic_with_error!(env, ContractError::InvalidPrice))
+        / 10_000
 }
 
 fn load_token(env: &Env, id: u64) -> AssetToken {
@@ -287,18 +356,39 @@ impl AssetNft {
 
     /// Sets the creator royalty charged on resales, in basis points (10,000 = 100%).
     /// Admin only. Zero disables royalties.
+    /// Emits `nft_royl` with `(old_bps, new_bps)` so indexers can see when resale economics change.
     pub fn set_royalty_bps(env: Env, admin: Address, bps: u32) {
         require_stored_admin(&env, &admin);
         if bps > 10_000 {
             panic_with_error!(&env, ContractError::InvalidRoyalty);
         }
+        let previous: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::RoyaltyBps)
+            .unwrap_or(0);
         env.storage().instance().set(&DataKey::RoyaltyBps, &bps);
+        env.events()
+            .publish((symbol_short!("nft_royl"),), (previous, bps));
+    }
+
+    /// Sets how old synced metadata may be before `get_token` flags it stale and `buy` refuses
+    /// it. `0` disables the check. Admin only (issue #2145).
+    pub fn set_max_sync_age(env: Env, admin: Address, secs: u64) {
+        require_stored_admin(&env, &admin);
+        env.storage().instance().set(&DataKey::MaxSyncAge, &secs);
+    }
+
+    /// Returns the maximum sync age in seconds; `0` means the staleness check is disabled.
+    pub fn get_max_sync_age(env: Env) -> u64 {
+        max_sync_age(&env)
     }
 
     /// Mints the NFT for an asset to `owner`. Admin only. One NFT per asset. Returns the token id.
     pub fn mint(env: Env, admin: Address, asset_id: u64, owner: Address, uri: String) -> u64 {
         ensure_not_paused(&env);
         require_stored_admin(&env, &admin);
+        validate_metadata(&env, &uri, 0);
         if env
             .storage()
             .persistent()
@@ -309,6 +399,11 @@ impl AssetNft {
 
         let id: u64 = env.storage().instance().get(&DataKey::NextId).unwrap_or(1);
         let now = env.ledger().timestamp();
+        let royalty_bps: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::RoyaltyBps)
+            .unwrap_or(0);
         let token = AssetToken {
             id,
             asset_id,
@@ -317,6 +412,8 @@ impl AssetNft {
             collateral_score: 0,
             maintenance_count: 0,
             synced_at: now,
+            stale: false,
+            royalty_bps,
         };
         save_token(&env, &token);
 
@@ -394,6 +491,7 @@ impl AssetNft {
     ) {
         ensure_not_paused(&env);
         require_stored_admin(&env, &admin);
+        validate_metadata(&env, &uri, collateral_score);
         let mut token = load_token(&env, token_id);
         token.uri = uri;
         token.collateral_score = collateral_score;
@@ -462,7 +560,9 @@ impl AssetNft {
     }
 
     /// Buys a listed NFT. The seller receives the price less any creator royalty, which goes
-    /// to the original minter. Ownership transfers to the buyer.
+    /// to the original minter. The royalty is the token's own rate applied to the price,
+    /// rounded up to the next payment-token unit (see `royalty_for`). Ownership transfers to
+    /// the buyer.
     pub fn buy(env: Env, buyer: Address, token_id: u64) {
         ensure_not_paused(&env);
         buyer.require_auth();
@@ -475,6 +575,10 @@ impl AssetNft {
             panic_with_error!(&env, ContractError::CannotBuyOwnToken);
         }
         let mut token = load_token(&env, token_id);
+        // The sale price is only as good as the synced metadata, so refuse stale values (issue #2145).
+        if is_stale(&env, token.synced_at) {
+            panic_with_error!(&env, ContractError::StaleMetadata);
+        }
         // A lien may be placed after listing, so re-check at sale time.
         ensure_asset_unlocked(&env, token.asset_id);
 
@@ -484,23 +588,14 @@ impl AssetNft {
             .get(&DataKey::PaymentToken)
             .unwrap_or_else(|| panic_with_error!(&env, ContractError::NotInitialized));
         let token_client = token::Client::new(&env, &payment);
-        let royalty_bps: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::RoyaltyBps)
-            .unwrap_or(0);
         let creator: Address = env
             .storage()
             .persistent()
             .get(&DataKey::Creator(token_id))
             .unwrap_or_else(|| panic_with_error!(&env, ContractError::TokenNotFound));
         // The creator only earns a royalty on resales; a creator selling their own NFT is paid in full.
-        let royalty = if creator != listing.seller && royalty_bps > 0 {
-            listing
-                .price
-                .checked_mul(royalty_bps as i128)
-                .unwrap_or_else(|| panic_with_error!(&env, ContractError::InvalidPrice))
-                / 10_000
+        let royalty = if creator != listing.seller && token.royalty_bps > 0 {
+            royalty_for(&env, listing.price, token.royalty_bps)
         } else {
             0
         };
@@ -534,8 +629,11 @@ impl AssetNft {
         );
     }
 
+    /// Returns the NFT, with `stale` set when its synced metadata is older than the maximum age.
     pub fn get_token(env: Env, token_id: u64) -> AssetToken {
-        load_token(&env, token_id)
+        let mut token = load_token(&env, token_id);
+        token.stale = is_stale(&env, token.synced_at);
+        token
     }
 
     /// Returns the current owner of the asset represented by `asset_id`, if it is tokenized.

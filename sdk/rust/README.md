@@ -47,8 +47,8 @@ its own invocation, so these controls run in the submitting client.
 
 | Control | Type | Behaviour |
 |---------|------|-----------|
-| Retry with backoff | `RetryPolicy`, `retry` | Exponential delay, capped at `max_delay_ms`, retries only errors the caller marks retryable |
-| Circuit breaker | `CircuitBreaker` | Opens after N consecutive failures, admits one probe after the cooldown |
+| Retry with backoff | `RetryPolicy`, `retry`, `Jitter` | Exponential ceiling capped at `max_delay_ms`, with equal jitter (delay in `ceiling/2..=ceiling`) so clients that fail together do not retry together; retries only errors the caller marks retryable |
+| Circuit breaker | `CircuitBreaker` | Opens after N consecutive failures, admits one probe after the cooldown; a probe with no result within the cooldown is replaced by a new one |
 | Rate limit | `TokenBucket` | Burst up to `capacity`, sustained `refill_per_second` |
 | Tracing | `SpanRecord`, `TraceContext` | One span per attempt, nested calls join the caller's trace |
 
@@ -65,6 +65,8 @@ mesh.register("lifecycle", ServiceConfig {
     cooldown_ms: 30_000,                       // probe again after 30s
     rate_capacity: 20,                         // burst of 20 calls
     rate_per_second: 10,                       // sustained 10 calls/s
+    attempt_timeout_ms: Some(5_000),           // an attempt over 5s is TimedOut, not retried
+    deadline_ms: Some(20_000),                 // no retry or backoff may cross 20s in total
 }, now_ms())?;
 
 let result = mesh.call(
@@ -78,6 +80,8 @@ let result = mesh.call(
 match result {
     Err(CallError::CircuitOpen { .. }) => { /* back off, do not submit */ }
     Err(CallError::RateLimited { .. }) => { /* queue or drop */ }
+    Err(CallError::TimedOut { .. }) => { /* outcome unknown, reconcile before resubmitting */ }
+    Err(CallError::DeadlineExceeded { .. }) => { /* budget spent, give up */ }
     _ => {}
 }
 let spans = mesh.take_spans();               // export to your tracing backend
@@ -86,3 +90,36 @@ let spans = mesh.take_spans();               // export to your tracing backend
 Do not retry non-idempotent calls on ambiguous failures (for example, a
 timeout after a transaction was submitted). Mark only errors you know did not
 change state as retryable.
+
+### Async callers
+
+Enable the `async` feature to get `retry_async` and `ServiceMesh::call_async`.
+They await each attempt and each backoff, so a runtime thread is not blocked:
+
+```toml
+mainstay-sdk = { version = "0.1", features = ["async"] }
+```
+
+```rust
+let result = mesh.call_async(
+    "lifecycle",
+    None,
+    &|| now_ms(),
+    |ms| tokio::time::sleep(std::time::Duration::from_millis(ms)),
+    |_attempt| async { submit_transaction().await },   // returns a Future<Output = Result<T, E>>
+    |err| err.is_transient(),
+).await;
+```
+
+`call_async` also cancels an attempt that passes `attempt_timeout_ms` or the
+call's `deadline_ms`, so a hung RPC call ends in `TimedOut` or
+`DeadlineExceeded`. The blocking `call` cannot interrupt a closure that never
+returns. Async code should use the `_async` functions. Timeouts and the
+deadline use tokio timers, while spans, the circuit breaker, and the rate
+limiter still use the injected clock.
+
+Timeouts bound latency without changing retry rules. `attempt_timeout_ms`
+caps a single attempt, and a timed-out attempt is never retried because it may
+still have taken effect. `deadline_ms` caps the whole call, including backoff:
+the mesh stops with `DeadlineExceeded` rather than start a retry that would
+cross the budget.

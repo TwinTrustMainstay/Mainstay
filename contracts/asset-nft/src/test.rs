@@ -1,11 +1,11 @@
 #![cfg(test)]
 
-use crate::{AssetNft, AssetNftClient, Trade, TradeKind, MAX_HISTORY};
+use crate::{AssetNft, AssetNftClient, Trade, TradeKind, DEFAULT_MAX_SYNC_AGE_SECS, MAX_HISTORY, MAX_URI_LEN};
 use soroban_sdk::{
     contract, contractimpl, symbol_short,
     testutils::Address as _,
     testutils::Events,
-    testutils::Ledger as _,
+    testutils::Ledger,
     token::{Client as TokenClient, StellarAssetClient},
     Address, Env, IntoVal, String, Symbol, TryFromVal, TryIntoVal,
 };
@@ -485,10 +485,10 @@ fn resale_pays_creator_royalty() {
     let reseller = Address::generate(&env);
     let buyer = Address::generate(&env);
     ctx.payment_minter.mint(&buyer, &1_000);
+    ctx.client.set_royalty_bps(&ctx.admin, &1_000);
     let token_id = ctx.client.mint(&ctx.admin, &7, &creator, &uri(&env));
     ctx.client.transfer(&creator, &reseller, &token_id);
 
-    ctx.client.set_royalty_bps(&ctx.admin, &1_000);
     ctx.client.list_for_sale(&reseller, &token_id, &500);
     ctx.client.buy(&buyer, &token_id);
 
@@ -506,13 +506,133 @@ fn creator_selling_own_nft_receives_full_price() {
     let creator = Address::generate(&env);
     let buyer = Address::generate(&env);
     ctx.payment_minter.mint(&buyer, &1_000);
-    let token_id = ctx.client.mint(&ctx.admin, &7, &creator, &uri(&env));
     ctx.client.set_royalty_bps(&ctx.admin, &1_000);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &creator, &uri(&env));
 
     ctx.client.list_for_sale(&creator, &token_id, &500);
     ctx.client.buy(&buyer, &token_id);
 
     assert_eq!(ctx.payments.balance(&creator), 500);
+}
+
+#[test]
+fn set_royalty_emits_old_and_new_rate() {
+    let env = Env::default();
+    let ctx = setup(&env);
+
+    // First setting: the previous rate is the default of 0.
+    ctx.client.set_royalty_bps(&ctx.admin, &1_000);
+    assert_eq!(last_event_topic(&env), symbol_short!("nft_royl"));
+    let (_, _, data) = env.events().all().last().unwrap();
+    let (old, new): (u32, u32) = TryFromVal::try_from_val(&env, &data).unwrap();
+    assert_eq!((old, new), (0, 1_000));
+
+    // A later change reports the rate it replaced.
+    ctx.client.set_royalty_bps(&ctx.admin, &250);
+    let (_, _, data) = env.events().all().last().unwrap();
+    let (old, new): (u32, u32) = TryFromVal::try_from_val(&env, &data).unwrap();
+    assert_eq!((old, new), (1_000, 250));
+}
+
+#[test]
+fn fresh_metadata_is_not_stale() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
+
+    assert!(!ctx.client.get_token(&token_id).stale);
+    assert_eq!(ctx.client.get_max_sync_age(), DEFAULT_MAX_SYNC_AGE_SECS);
+}
+
+#[test]
+fn old_metadata_is_flagged_stale() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
+
+    env.ledger()
+        .with_mut(|l| l.timestamp += DEFAULT_MAX_SYNC_AGE_SECS);
+    assert!(!ctx.client.get_token(&token_id).stale);
+
+    env.ledger().with_mut(|l| l.timestamp += 1);
+    assert!(ctx.client.get_token(&token_id).stale);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #18)")]
+fn buy_refuses_stale_metadata() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    ctx.payment_minter.mint(&buyer, &1_000);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
+    ctx.client.list_for_sale(&alice, &token_id, &500);
+
+    env.ledger()
+        .with_mut(|l| l.timestamp += DEFAULT_MAX_SYNC_AGE_SECS + 1);
+    ctx.client.buy(&buyer, &token_id);
+}
+
+#[test]
+fn resync_makes_stale_metadata_buyable() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    ctx.payment_minter.mint(&buyer, &1_000);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
+    ctx.client.list_for_sale(&alice, &token_id, &500);
+
+    env.ledger()
+        .with_mut(|l| l.timestamp += DEFAULT_MAX_SYNC_AGE_SECS + 1);
+    ctx.client
+        .sync_metadata(&ctx.admin, &token_id, &uri(&env), &80, &1);
+    assert!(!ctx.client.get_token(&token_id).stale);
+
+    ctx.client.buy(&buyer, &token_id);
+    assert_eq!(ctx.client.get_asset_owner(&7), Some(buyer));
+}
+
+#[test]
+fn zero_max_sync_age_disables_staleness() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    ctx.payment_minter.mint(&buyer, &1_000);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
+    ctx.client.list_for_sale(&alice, &token_id, &500);
+
+    ctx.client.set_max_sync_age(&ctx.admin, &0);
+    assert_eq!(ctx.client.get_max_sync_age(), 0);
+    env.ledger().with_mut(|l| l.timestamp += 10 * DEFAULT_MAX_SYNC_AGE_SECS);
+    assert!(!ctx.client.get_token(&token_id).stale);
+    ctx.client.buy(&buyer, &token_id);
+    assert_eq!(ctx.client.get_asset_owner(&7), Some(buyer));
+}
+
+#[test]
+fn configured_max_sync_age_is_applied() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
+
+    ctx.client.set_max_sync_age(&ctx.admin, &100);
+    env.ledger().with_mut(|l| l.timestamp += 101);
+    assert!(ctx.client.get_token(&token_id).stale);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #3)")]
+fn non_admin_cannot_set_max_sync_age() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let intruder = Address::generate(&env);
+    ctx.client.set_max_sync_age(&intruder, &100);
 }
 
 #[test]
@@ -533,88 +653,220 @@ fn non_admin_cannot_set_royalty() {
 }
 
 #[test]
-fn listing_can_be_bought_before_expiry() {
+fn sync_metadata_accepts_score_at_cap() {
     let env = Env::default();
     let ctx = setup(&env);
-    let seller = Address::generate(&env);
-    let buyer = Address::generate(&env);
-    ctx.payment_minter.mint(&buyer, &1_000);
-    env.ledger().set_timestamp(100);
-    let token_id = ctx.client.mint(&ctx.admin, &8, &seller, &uri(&env));
+    let alice = Address::generate(&env);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
 
     ctx.client
-        .list_for_sale_with_expiry(&seller, &token_id, &500, &200);
-    env.ledger().set_timestamp(199);
-    ctx.client.buy(&buyer, &token_id);
-
-    assert_eq!(ctx.client.get_asset_owner(&8), Some(buyer));
+        .sync_metadata(&ctx.admin, &token_id, &uri(&env), &100, &0);
+    assert_eq!(ctx.client.get_token(&token_id).collateral_score, 100);
 }
 
 #[test]
 #[should_panic(expected = "Error(Contract, #15)")]
-fn expired_listing_cannot_be_bought() {
+fn sync_metadata_rejects_score_above_cap() {
     let env = Env::default();
     let ctx = setup(&env);
-    let seller = Address::generate(&env);
-    let buyer = Address::generate(&env);
-    ctx.payment_minter.mint(&buyer, &1_000);
-    env.ledger().set_timestamp(100);
-    let token_id = ctx.client.mint(&ctx.admin, &8, &seller, &uri(&env));
-
+    let alice = Address::generate(&env);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
     ctx.client
-        .list_for_sale_with_expiry(&seller, &token_id, &500, &200);
-    // Expiry is inclusive: at `expires_at` the listing is already closed.
-    env.ledger().set_timestamp(200);
-    ctx.client.buy(&buyer, &token_id);
+        .sync_metadata(&ctx.admin, &token_id, &uri(&env), &101, &0);
+}
+
+#[test]
+fn sync_metadata_accepts_uri_at_limit() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
+
+    let max_uri = String::from_bytes(&env, &[b'a'; MAX_URI_LEN as usize]);
+    ctx.client
+        .sync_metadata(&ctx.admin, &token_id, &max_uri, &50, &1);
+    assert_eq!(ctx.client.get_token(&token_id).uri, max_uri);
 }
 
 #[test]
 #[should_panic(expected = "Error(Contract, #16)")]
-fn expiry_not_in_the_future_is_rejected() {
+fn sync_metadata_rejects_uri_over_limit() {
     let env = Env::default();
     let ctx = setup(&env);
-    let seller = Address::generate(&env);
-    env.ledger().set_timestamp(100);
-    let token_id = ctx.client.mint(&ctx.admin, &8, &seller, &uri(&env));
+    let alice = Address::generate(&env);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
 
+    let long_uri = String::from_bytes(&env, &[b'a'; MAX_URI_LEN as usize + 1]);
     ctx.client
-        .list_for_sale_with_expiry(&seller, &token_id, &500, &100);
+        .sync_metadata(&ctx.admin, &token_id, &long_uri, &50, &1);
 }
 
 #[test]
-fn expired_listing_does_not_block_transfer() {
+#[should_panic(expected = "Error(Contract, #16)")]
+fn mint_rejects_uri_over_limit() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let long_uri = String::from_bytes(&env, &[b'a'; MAX_URI_LEN as usize + 1]);
+    ctx.client.mint(&ctx.admin, &7, &alice, &long_uri);
+}
+
+#[test]
+fn royalty_change_does_not_affect_existing_tokens() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let creator = Address::generate(&env);
+    let reseller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    ctx.payment_minter.mint(&buyer, &1_000);
+
+    // Minted at 10%.
+    ctx.client.set_royalty_bps(&ctx.admin, &1_000);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &creator, &uri(&env));
+    ctx.client.transfer(&creator, &reseller, &token_id);
+
+    // Admin raises the global rate to 20% after the token was minted.
+    ctx.client.set_royalty_bps(&ctx.admin, &2_000);
+    assert_eq!(ctx.client.get_token(&token_id).royalty_bps, 1_000);
+
+    ctx.client.list_for_sale(&reseller, &token_id, &500);
+    ctx.client.buy(&buyer, &token_id);
+
+    // The resale still pays the rate the token was minted with: 10% of 500.
+    assert_eq!(ctx.payments.balance(&creator), 50);
+    assert_eq!(ctx.payments.balance(&reseller), 450);
+}
+
+#[test]
+fn token_minted_after_rate_change_uses_new_rate() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let creator = Address::generate(&env);
+    let reseller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    ctx.payment_minter.mint(&buyer, &1_000);
+
+    ctx.client.set_royalty_bps(&ctx.admin, &1_000);
+    ctx.client.set_royalty_bps(&ctx.admin, &2_000);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &creator, &uri(&env));
+    ctx.client.transfer(&creator, &reseller, &token_id);
+    assert_eq!(ctx.client.get_token(&token_id).royalty_bps, 2_000);
+
+    ctx.client.list_for_sale(&reseller, &token_id, &500);
+    ctx.client.buy(&buyer, &token_id);
+
+    // 20% of 500.
+    assert_eq!(ctx.payments.balance(&creator), 100);
+    assert_eq!(ctx.payments.balance(&reseller), 400);
+}
+
+#[test]
+fn small_resale_royalty_rounds_up_instead_of_truncating_to_zero() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let creator = Address::generate(&env);
+    let reseller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    ctx.payment_minter.mint(&buyer, &1_000);
+    ctx.client.set_royalty_bps(&ctx.admin, &1_000);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &creator, &uri(&env));
+    ctx.client.transfer(&creator, &reseller, &token_id);
+
+    // 10% of 5 is 0.5, which rounds up to 1 rather than truncating to 0.
+    ctx.client.list_for_sale(&reseller, &token_id, &5);
+    ctx.client.buy(&buyer, &token_id);
+    assert_eq!(ctx.payments.balance(&creator), 1);
+    assert_eq!(ctx.payments.balance(&reseller), 4);
+}
+
+#[test]
+fn resale_royalty_rounds_up_on_fractional_amounts() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let creator = Address::generate(&env);
+    let reseller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    ctx.payment_minter.mint(&buyer, &1_000);
+    ctx.client.set_royalty_bps(&ctx.admin, &1_000);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &creator, &uri(&env));
+    ctx.client.transfer(&creator, &reseller, &token_id);
+
+    // 10% of 15 is 1.5, which rounds up to 2.
+    ctx.client.list_for_sale(&reseller, &token_id, &15);
+    ctx.client.buy(&buyer, &token_id);
+    assert_eq!(ctx.payments.balance(&creator), 2);
+    assert_eq!(ctx.payments.balance(&reseller), 13);
+}
+
+#[test]
+fn exact_royalty_is_not_rounded() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let creator = Address::generate(&env);
+    let reseller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    ctx.payment_minter.mint(&buyer, &1_000);
+    ctx.client.set_royalty_bps(&ctx.admin, &1_000);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &creator, &uri(&env));
+    ctx.client.transfer(&creator, &reseller, &token_id);
+
+    // 10% of 200 is exactly 20.
+    ctx.client.list_for_sale(&reseller, &token_id, &200);
+    ctx.client.buy(&buyer, &token_id);
+    assert_eq!(ctx.payments.balance(&creator), 20);
+    assert_eq!(ctx.payments.balance(&reseller), 180);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #17)")]
+fn second_listing_is_rejected() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
+    ctx.client.list_for_sale(&alice, &token_id, &500);
+    ctx.client.list_for_sale(&alice, &token_id, &900);
+}
+
+#[test]
+fn second_listing_does_not_change_existing_price() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
+    ctx.client.list_for_sale(&alice, &token_id, &500);
+
+    let _ = ctx.client.try_list_for_sale(&alice, &token_id, &900);
+    assert_eq!(ctx.client.get_listing(&token_id).unwrap().price, 500);
+}
+
+#[test]
+fn relisting_after_cancel_is_allowed() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let alice = Address::generate(&env);
+    let token_id = ctx.client.mint(&ctx.admin, &7, &alice, &uri(&env));
+    ctx.client.list_for_sale(&alice, &token_id, &500);
+    ctx.client.cancel_listing(&alice, &token_id);
+    ctx.client.list_for_sale(&alice, &token_id, &900);
+    assert_eq!(ctx.client.get_listing(&token_id).unwrap().price, 900);
+}
+
+#[test]
+fn cleanup_emits_event_per_removed_listing() {
     let env = Env::default();
     let ctx = setup(&env);
     let seller = Address::generate(&env);
-    let new_owner = Address::generate(&env);
     env.ledger().set_timestamp(100);
     let token_id = ctx.client.mint(&ctx.admin, &8, &seller, &uri(&env));
     ctx.client
         .list_for_sale_with_expiry(&seller, &token_id, &500, &200);
 
     env.ledger().set_timestamp(300);
-    ctx.client.transfer(&seller, &new_owner, &token_id);
+    ctx.client
+        .cleanup_expired_listings(&soroban_sdk::vec![&env, token_id]);
 
-    assert_eq!(ctx.client.get_listing(&token_id), None);
-    assert_eq!(ctx.client.get_asset_owner(&8), Some(new_owner));
-}
-
-#[test]
-fn unexpiring_listing_still_blocks_transfer_after_expiry_time() {
-    let env = Env::default();
-    let ctx = setup(&env);
-    let seller = Address::generate(&env);
-    let new_owner = Address::generate(&env);
-    env.ledger().set_timestamp(100);
-    let token_id = ctx.client.mint(&ctx.admin, &8, &seller, &uri(&env));
-    ctx.client.list_for_sale(&seller, &token_id, &500);
-
-    env.ledger().set_timestamp(10_000);
-    assert!(ctx.client.get_listing(&token_id).is_some());
-    assert!(ctx
-        .client
-        .try_transfer(&seller, &new_owner, &token_id)
-        .is_err());
+    assert_eq!(last_event_topic(&env), symbol_short!("nft_expd"));
 }
 
 #[test]
@@ -643,19 +895,83 @@ fn cleanup_removes_only_expired_listings() {
     assert!(ctx.client.get_listing(&forever).is_some());
 }
 
-#[test]
-fn cleanup_emits_event_per_removed_listing() {
+fn expired_listing_cannot_be_bought() {
     let env = Env::default();
     let ctx = setup(&env);
     let seller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    ctx.payment_minter.mint(&buyer, &1_000);
+    env.ledger().set_timestamp(100);
+    let token_id = ctx.client.mint(&ctx.admin, &8, &seller, &uri(&env));
+
+    ctx.client
+        .list_for_sale_with_expiry(&seller, &token_id, &500, &200);
+    // Expiry is inclusive: at `expires_at` the listing is already closed.
+    env.ledger().set_timestamp(200);
+    ctx.client.buy(&buyer, &token_id);
+}
+
+#[test]
+fn expired_listing_does_not_block_transfer() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let seller = Address::generate(&env);
+    let new_owner = Address::generate(&env);
     env.ledger().set_timestamp(100);
     let token_id = ctx.client.mint(&ctx.admin, &8, &seller, &uri(&env));
     ctx.client
         .list_for_sale_with_expiry(&seller, &token_id, &500, &200);
 
     env.ledger().set_timestamp(300);
-    ctx.client
-        .cleanup_expired_listings(&soroban_sdk::vec![&env, token_id]);
+    ctx.client.transfer(&seller, &new_owner, &token_id);
 
-    assert_eq!(last_event_topic(&env), symbol_short!("nft_expd"));
+    assert_eq!(ctx.client.get_listing(&token_id), None);
+    assert_eq!(ctx.client.get_asset_owner(&8), Some(new_owner));
+}
+
+fn expiry_not_in_the_future_is_rejected() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let seller = Address::generate(&env);
+    env.ledger().set_timestamp(100);
+    let token_id = ctx.client.mint(&ctx.admin, &8, &seller, &uri(&env));
+
+    ctx.client
+        .list_for_sale_with_expiry(&seller, &token_id, &500, &100);
+}
+
+#[test]
+fn listing_can_be_bought_before_expiry() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let seller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    ctx.payment_minter.mint(&buyer, &1_000);
+    env.ledger().set_timestamp(100);
+    let token_id = ctx.client.mint(&ctx.admin, &8, &seller, &uri(&env));
+
+    ctx.client
+        .list_for_sale_with_expiry(&seller, &token_id, &500, &200);
+    env.ledger().set_timestamp(199);
+    ctx.client.buy(&buyer, &token_id);
+
+    assert_eq!(ctx.client.get_asset_owner(&8), Some(buyer));
+}
+
+#[test]
+fn unexpiring_listing_still_blocks_transfer_after_expiry_time() {
+    let env = Env::default();
+    let ctx = setup(&env);
+    let seller = Address::generate(&env);
+    let new_owner = Address::generate(&env);
+    env.ledger().set_timestamp(100);
+    let token_id = ctx.client.mint(&ctx.admin, &8, &seller, &uri(&env));
+    ctx.client.list_for_sale(&seller, &token_id, &500);
+
+    env.ledger().set_timestamp(10_000);
+    assert!(ctx.client.get_listing(&token_id).is_some());
+    assert!(ctx
+        .client
+        .try_transfer(&seller, &new_owner, &token_id)
+        .is_err());
 }

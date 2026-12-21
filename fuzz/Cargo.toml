@@ -38,6 +38,15 @@ path = "../contracts/marketplace"
 [dependencies.asset-nft]
 path = "../contracts/asset-nft"
 
+[dependencies.mobile-api]
+path = "../sdk/mobile-api"
+
+[dependencies.mobile-api-contract]
+path = "../contracts/mobile-api"
+
+[dependencies.governance]
+path = "../contracts/governance"
+
 [dependencies.ed25519-dalek]
 version = "2.2.0"
 
@@ -69,6 +78,34 @@ bench = false
 [[bin]]
 name = "asset_nft_fuzz"
 path = "fuzz_targets/asset_nft_fuzz.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mobile_api_version_fuzz"
+path = "fuzz_targets/mobile_api_version_fuzz.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mobile_sync_fuzz"
+path = "fuzz_targets/mobile_sync_fuzz.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "governance_vote_fuzz"
+path = "fuzz_targets/governance_vote_fuzz.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "timestamping_fuzz"
+path = "fuzz_targets/timestamping_fuzz.rs"
 test = false
 doc = false
 bench = false
