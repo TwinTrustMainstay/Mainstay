@@ -8,7 +8,7 @@ parameter store. The source of truth is `contracts/governance/src/lib.rs`.
 
 | Term | Meaning |
 | --- | --- |
-| Voting shares | Units held by holders. Minted by the admin with `mint_shares`. Transferable with `transfer_shares`. |
+| Voting shares | Units held by holders. Minted by the admin with `mint_shares`, which is capped per one-day epoch at 10% of the supply at the epoch's first mint (floor 1,000 shares). The `GOV_MINT` event carries `(admin, amount, new_total)`. Transferable with `transfer_shares`. |
 | Voting weight | A voter's share balance at the moment they vote. |
 | Total supply snapshot | Total shares outstanding when the proposal was created. Quorum is measured against this value. |
 | Treasury | A budget ledger (not a token balance). Funded by the admin with `fund_treasury`. Funding grants debit it. |
@@ -24,9 +24,11 @@ Set once in `initialize` through `GovernanceConfig`:
 | `quorum_bps` | `u32` | `1..=10_000` | Minimum turnout as a share of the total supply snapshot. |
 | `approval_threshold_bps` | `u32` | `1..=10_000` | Minimum share of votes cast that must be in favour. |
 | `min_proposal_shares` | `u64` | any | Minimum shares a holder must own to create a proposal. |
+| `execution_delay_secs` | `u64` | any (`0` disables) | Seconds between finalizing a `Passed` proposal and when it may be executed. |
+| `execution_window_secs` | `u64` | `1..` | Seconds, counted from the end of the execution delay, during which a passed proposal can be executed. After that it fails with `ProposalExpired`. |
 
-`initialize` rejects any quorum or threshold outside `1..=10_000` with `InvalidConfig`, and
-rejects a second call with `AlreadyInitialized`.
+`initialize` rejects any quorum or threshold outside `1..=10_000`, and a zero
+`execution_window_secs`, with `InvalidConfig`. It also rejects a second call with `AlreadyInitialized`.
 
 ## Proposal kinds
 
