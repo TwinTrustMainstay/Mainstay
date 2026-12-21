@@ -15,10 +15,12 @@ This reference guide provides a comprehensive overview of all smart contract eve
 5. [Lending Contract Events](#lending-contract-events)
 6. [Bridge Contract Events](#bridge-contract-events)
 7. [Insurance Pool Contract Events](#insurance-pool-contract-events)
-8. [Parsing Event Data](#parsing-event-data)
+8. [EngineerBond Contract Events](#engineerbond-contract-events)
+9. [Governance Contract Events](#governance-contract-events)
+10. [Parsing Event Data](#parsing-event-data)
    - [TypeScript Parsing Example](#typescript-parsing-example)
    - [Rust Event Parsing Example](#rust-event-parsing-example)
-9. [Subscription & Indexing Strategies](#subscription--indexing-strategies)
+11. [Subscription & Indexing Strategies](#subscription--indexing-strategies)
 
 ---
 
@@ -350,6 +352,135 @@ Emitted after a provider's shares are burned and the provider receives their pro
 - **Data**: `(provider: Address, amount: i128, shares: i128)`
 - **Emission Conditions**: Emitted by `withdraw_capital` after the provider's share balance and pool totals are updated and the token transfer succeeds.
 - **Use Cases**: Reconcile capital outflows, track provider withdrawals, and update pool liquidity analytics.
+
+## EngineerBond Contract Events
+
+The `EngineerBond` contract holds engineer performance bonds. Its events are listed below.
+Pause and unpause also emit events, so an indexer can alert when the contract is halted.
+
+| Symbol | Emitted by | Topics | Data |
+|--------|------------|--------|------|
+| `bond_post` | `post_bond` | `(Symbol("bond_post"))` | `(engineer: Address, amount: i128)` |
+| `bond_slsh` | `slash` | `(Symbol("bond_slsh"))` | `(engineer: Address, amount: i128)` |
+| `bond_wdrw` | `withdraw_bond` | `(Symbol("bond_wdrw"))` | `(engineer: Address, amount: i128)` |
+| `disp_opn` | `open_dispute` | `(Symbol("disp_opn"))` | `(engineer: Address, dispute_id: u32, admin: Address, reason: String, evidence_hash: BytesN<32>, claimed_amount: i128)` |
+| `bond_disp` | `resolve_dispute` | `(Symbol("bond_disp"))` | `(engineer: Address, dispute_id: u32, outcome: DisputeOutcome)` |
+| `bond_trnc` | history cap reached on any write | `(Symbol("bond_trnc"))` | `(engineer: Address, dropped_kind: EventKind)` |
+| `perf_cnt` | `open_performance_dispute` | `(Symbol("perf_cnt"))` | `(engineer: Address, dispute_id: u32, entry_index: u32, reason: String, evidence_hash: BytesN<32>)` |
+| `bond_pau` | `pause` | `(Symbol("bond_pau"))` | `(admin: Address, timestamp: u64)` |
+| `bond_unp` | `unpause` | `(Symbol("bond_unp"))` | `(admin: Address, timestamp: u64)` |
+
+Each event's topic is only its symbol. The engineer address is in the data, so filter on the
+symbol and then read the engineer from the data. The `bond_trnc` event fires when a write drops
+the oldest history entry.
+
+### Decoding bond history
+
+`get_history` and `get_history_page` return `BondEvent` entries, oldest first. Each entry has:
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `schema_version` | `u32` | Layout version of this entry. Currently `1`. |
+| `kind` | `EventKind` | What happened. See the table below. |
+| `amount` | `i128` | Token amount for `Posted`, `Slashed` and `Withdrawn`. `0` otherwise. |
+| `timestamp` | `u64` | Ledger timestamp when the entry was recorded. |
+
+`EventKind` values are fixed `u32` discriminants: `Posted = 0`, `Slashed = 1`, `Withdrawn = 2`,
+`GoodJob = 3`, `PoorJob = 4`, `DisputeOpened = 5`, `DisputeResolved = 6`, `DisputeTimedOut = 7`.
+
+Decoding rules:
+
+1. Read `schema_version` before reading any other field. Choose the decoder from that value.
+2. Version `1` is the layout above. Treat an unknown `kind` as unknown data, not as an error.
+   Newer kinds may be added later under a new schema version.
+3. Entries are never rewritten. An entry keeps the `schema_version` it was written with, so
+   old and new entries can sit in the same history. Do not assume one version per engineer.
+4. `DisputeOpened` entries do not say who opened the dispute. Read `get_dispute` for
+   `opened_by`. An engineer dispute has `opened_by` equal to the engineer and a non-empty
+   `contested_entry`. An admin dispute has an empty `contested_entry`. The `perf_cnt` event
+   marks an engineer dispute when it is opened.
+5. `get_history_dropped` counts entries removed by the 50-entry cap. Entries removed this way
+   are gone from history, so a complete index must be built from `bond_*` events, not from
+   history alone.
+## Governance Contract Events
+
+The `Governance` contract emits events for voting shares, proposals, votes, and the treasury. Topics are a fixed symbol, optionally followed by an entity key. The data is a tuple unless noted. Symbols are the `symbol_short!` values from `contracts/governance/src/lib.rs`.
+
+Every write to the governance configuration or the parameter store emits an event that carries the value before and after the write. Indexers can rebuild the parameter and configuration history from these events alone, without reading contract state at each ledger.
+
+### 1. `GOV_MINT` — Voting Shares Minted
+
+- **Topics**: `(Symbol("GOV_MINT"), holder: Address)`
+- **Data**: `(admin: Address, amount: u64)`
+- **Emission Conditions**: Emitted by `mint_shares` after the holder's balance and total supply are updated.
+- **Use Cases**: Track the share register and total supply.
+
+### 2. `GOV_XFER` — Voting Shares Transferred
+
+- **Topics**: `(Symbol("GOV_XFER"))`
+- **Data**: `(from: Address, to: Address, amount: u64)`
+- **Emission Conditions**: Emitted by `transfer_shares` after both balances are updated.
+- **Use Cases**: Reconstruct each holder's share balance and its history.
+
+### 3. `GOV_PROP` — Proposal Created
+
+- **Topics**: `(Symbol("GOV_PROP"), proposal_id: u64)`
+- **Data**: `(proposer: Address, voting_ends_at: u64)`
+- **Emission Conditions**: Emitted by `create_proposal` after the proposal is stored.
+- **Use Cases**: Index proposals and their voting deadlines.
+
+### 4. `GOV_VOTE` — Vote Cast
+
+- **Topics**: `(Symbol("GOV_VOTE"), proposal_id: u64)`
+- **Data**: `(voter: Address, support: bool, weight: u64)`
+- **Emission Conditions**: Emitted by `vote`. `weight` is the voter's balance at proposal creation. A voter appears at most once per proposal.
+- **Use Cases**: Tally votes live, and audit turnout against quorum.
+
+### 5. `GOV_FIN` — Proposal Finalized
+
+- **Topics**: `(Symbol("GOV_FIN"), proposal_id: u64)`
+- **Data**: `(status: ProposalStatus)`, one of `Passed`, `Rejected`, or `NoQuorum`.
+- **Emission Conditions**: Emitted by `finalize_proposal` once the voting period has ended.
+- **Use Cases**: Track outcomes and decide which proposals are ready to execute.
+
+### 6. `GOV_EXEC` — Proposal Executed
+
+- **Topics**: `(Symbol("GOV_EXEC"), proposal_id: u64)`
+- **Data**: `(executed_at: u64)`, the ledger timestamp of execution.
+- **Emission Conditions**: Emitted by `execute_proposal` after the proposal's action is applied. `GOV_CFG`, `GOV_PARM`, or `GOV_FUND` (with the proposal id as topic) is emitted just before it, depending on the kind.
+- **Use Cases**: Mark proposals as executed. Join with the change events below for the full picture.
+
+### 7. `GOV_FUND` — Treasury Credit and Funding Grant
+
+Two events share this symbol. Their topics differ:
+
+- **Treasury credit**: `(Symbol("GOV_FUND"))`, data `(admin: Address, amount: u64)`. Emitted by `fund_treasury`.
+- **Funding grant**: `(Symbol("GOV_FUND"), proposal_id: u64)`, data `(recipient: Address, amount: u64)`. Emitted by `execute_proposal` for a `Funding` proposal.
+
+- **Use Cases**: Track treasury inflows and grants paid out. The treasury token has already moved when this event is emitted (issue #2117): `fund_treasury` transfers it from the admin into the contract, and a funding grant transfers it from the contract to the recipient.
+
+### 8. `GOV_CFG` — Governance Configuration Changed
+
+- **Topics**: `(Symbol("GOV_CFG"))`
+- **Data**: `(proposal_id: Option<u64>, before: Option<GovernanceConfig>, after: GovernanceConfig)`
+- **Emission Conditions**: Emitted by `initialize`, which sets `proposal_id` and `before` to `None`. Also emitted by `execute_proposal` for a `Config` proposal, with `proposal_id` set and `before` holding the configuration that was replaced.
+- **Use Cases**: Reconstruct the governance settings in force at any point in time.
+
+### 9. `GOV_PARM` — Platform Parameter Changed
+
+- **Topics**: `(Symbol("GOV_PARM"), name: Symbol)`
+- **Data**: `(proposal_id: u64, before: Option<u64>, after: u64)`
+- **Emission Conditions**: Emitted by `execute_proposal` for a `Parameter` proposal. `before` is `None` if the parameter had never been set.
+- **Use Cases**: Track the value history of each governable parameter (`FEE_BPS`, `SLASH_BPS`, `HEARTBEAT`), with the proposal that changed it.
+
+### 10. `GOV_CNCL` — Passed Proposal Cancelled
+
+- **Topics**: `(Symbol("GOV_CNCL"), proposal_id: u64)`
+- **Data**: `(signers: Vec<Address>, reason: String)`. `signers` are the guardians who authorized the cancellation, and `reason` is the required, non-empty explanation.
+- **Emission Conditions**: Emitted by `cancel_passed_proposal` after the proposal's status is set to `Cancelled`. Only proposals in the `Passed` state can be cancelled, so a cancelled proposal is never executed.
+- **Use Cases**: Alert on emergency cancellations, and record the reason and the guardians who approved it.
+
+---
 
 ## Parsing Event Data
 

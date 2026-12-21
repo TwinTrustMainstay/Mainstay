@@ -29,6 +29,48 @@ use std::future::Future;
 #[cfg(feature = "async")]
 use std::time::Duration;
 
+/// A seedable source of randomness for backoff jitter.
+///
+/// Clients that fail together must not retry together, so each delay is spread
+/// over a random point in its range. Tests inject a fixed seed to get a
+/// repeatable sequence. Production code uses [`Jitter::from_entropy`], so
+/// separate processes draw different delays.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Jitter {
+    state: u64,
+}
+
+impl Jitter {
+    /// Creates a source with a fixed seed. The same seed gives the same sequence.
+    pub fn seeded(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    /// Creates a source seeded from the process's random hasher state.
+    pub fn from_entropy() -> Self {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        Self::seeded(RandomState::new().build_hasher().finish())
+    }
+
+    /// Returns the next value of the SplitMix64 sequence.
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Returns a value in `0..=max`. The modulo bias is negligible for backoff.
+    fn up_to_inclusive(&mut self, max: u64) -> u64 {
+        match max.checked_add(1) {
+            Some(range) => self.next_u64() % range,
+            None => self.next_u64(),
+        }
+    }
+}
+
 /// Exponential backoff policy.
 ///
 /// `max_attempts` counts the first try, so `1` means no retries.
@@ -67,25 +109,37 @@ impl RetryPolicy {
         self.max_attempts
     }
 
-    /// Delay before retry `retry_index` (0 is the first retry).
+    /// The un-jittered ceiling for retry `retry_index` (0 is the first retry).
     ///
-    /// The delay doubles on each retry and is capped at `max_delay_ms`.
+    /// The ceiling doubles on each retry and is capped at `max_delay_ms`.
     /// Large indexes saturate rather than overflow.
-    pub fn backoff_ms(&self, retry_index: u32) -> u64 {
+    pub fn ceiling_ms(&self, retry_index: u32) -> u64 {
         let factor = 1u64.checked_shl(retry_index).unwrap_or(u64::MAX);
         self.base_delay_ms
             .saturating_mul(factor)
             .min(self.max_delay_ms)
     }
+
+    /// Delay before retry `retry_index`, with equal jitter.
+    ///
+    /// The result lies in `ceiling / 2 ..= ceiling`, where `ceiling` is
+    /// [`RetryPolicy::ceiling_ms`]. Keeping half of the ceiling as a floor
+    /// spreads clients out while still backing off, so no retry fires at once.
+    pub fn backoff_ms(&self, retry_index: u32, jitter: &mut Jitter) -> u64 {
+        let ceiling = self.ceiling_ms(retry_index);
+        let floor = ceiling / 2;
+        floor + jitter.up_to_inclusive(ceiling - floor)
+    }
 }
 
 /// Runs `op` until it succeeds, fails with a non-retryable error, or uses up
 /// its attempts. `op` receives the 1-based attempt number. `sleep` is called
-/// with the backoff delay in milliseconds before each retry.
+/// with the jittered backoff delay in milliseconds before each retry.
 pub fn retry<T, E>(
     policy: RetryPolicy,
     mut op: impl FnMut(u32) -> Result<T, E>,
     is_retryable: impl Fn(&E) -> bool,
+    jitter: &mut Jitter,
     mut sleep: impl FnMut(u64),
 ) -> Result<T, E> {
     let mut attempt = 1;
@@ -96,7 +150,7 @@ pub fn retry<T, E>(
                 if attempt >= policy.max_attempts() || !is_retryable(&err) {
                     return Err(err);
                 }
-                sleep(policy.backoff_ms(attempt - 1));
+                sleep(policy.backoff_ms(attempt - 1, jitter));
                 attempt += 1;
             }
         }
@@ -111,6 +165,7 @@ pub async fn retry_async<T, E, Fut, S, SFut>(
     policy: RetryPolicy,
     mut op: impl FnMut(u32) -> Fut,
     is_retryable: impl Fn(&E) -> bool,
+    jitter: &mut Jitter,
     mut sleep: S,
 ) -> Result<T, E>
 where
@@ -126,7 +181,7 @@ where
                 if attempt >= policy.max_attempts() || !is_retryable(&err) {
                     return Err(err);
                 }
-                sleep(policy.backoff_ms(attempt - 1)).await;
+                sleep(policy.backoff_ms(attempt - 1, jitter)).await;
                 attempt += 1;
             }
         }
@@ -149,6 +204,10 @@ pub enum CircuitState {
 /// After `failure_threshold` consecutive failures the breaker opens. It stays
 /// open for `cooldown_ms`, then admits one probe call. A successful probe
 /// closes the breaker, and a failed probe opens it again.
+///
+/// A probe that never reports would otherwise hold the breaker half-open
+/// forever. If no result arrives within `cooldown_ms` of the probe starting,
+/// the next call is admitted as a new probe.
 #[derive(Clone, Debug)]
 pub struct CircuitBreaker {
     failure_threshold: u32,
@@ -157,6 +216,7 @@ pub struct CircuitBreaker {
     state: CircuitState,
     opened_at_ms: u64,
     probe_in_flight: bool,
+    probe_started_ms: u64,
 }
 
 impl CircuitBreaker {
@@ -172,6 +232,7 @@ impl CircuitBreaker {
             state: CircuitState::Closed,
             opened_at_ms: 0,
             probe_in_flight: false,
+            probe_started_ms: 0,
         })
     }
 
@@ -184,28 +245,36 @@ impl CircuitBreaker {
     ///
     /// Calling this moves an open breaker to half-open once the cooldown has
     /// elapsed, and that call is the probe. While a probe is in flight, other
-    /// calls are rejected.
+    /// calls are rejected. A probe in flight for `cooldown_ms` or longer is
+    /// treated as lost, and the next call becomes a new probe.
     pub fn allow(&mut self, now_ms: u64) -> bool {
         match self.state {
             CircuitState::Closed => true,
             CircuitState::Open => {
                 if now_ms.saturating_sub(self.opened_at_ms) >= self.cooldown_ms {
                     self.state = CircuitState::HalfOpen;
-                    self.probe_in_flight = true;
+                    self.start_probe(now_ms);
                     true
                 } else {
                     false
                 }
             }
             CircuitState::HalfOpen => {
-                if self.probe_in_flight {
+                let probe_timed_out =
+                    now_ms.saturating_sub(self.probe_started_ms) >= self.cooldown_ms;
+                if self.probe_in_flight && !probe_timed_out {
                     false
                 } else {
-                    self.probe_in_flight = true;
+                    self.start_probe(now_ms);
                     true
                 }
             }
         }
+    }
+
+    fn start_probe(&mut self, now_ms: u64) {
+        self.probe_in_flight = true;
+        self.probe_started_ms = now_ms;
     }
 
     /// Records a successful call and closes the breaker.
@@ -514,6 +583,7 @@ pub struct ServiceMesh {
     states: HashMap<String, ServiceState>,
     spans: SpanBuffer,
     ids: IdGen,
+    jitter: Jitter,
 }
 
 impl Default for ServiceMesh {
@@ -524,18 +594,29 @@ impl Default for ServiceMesh {
 
 impl ServiceMesh {
     /// Creates an empty mesh that buffers up to [`DEFAULT_SPAN_CAPACITY`] spans.
+    /// Backoff jitter is seeded from process entropy.
     pub fn new() -> Self {
-        Self::with_span_capacity(DEFAULT_SPAN_CAPACITY)
+        Self::with_parts(DEFAULT_SPAN_CAPACITY, Jitter::from_entropy())
     }
 
     /// Creates an empty mesh that buffers up to `span_capacity` spans between
     /// drains. Spans beyond that are dropped and counted in [`MeshStatus`].
     pub fn with_span_capacity(span_capacity: usize) -> Self {
+        Self::with_parts(span_capacity, Jitter::from_entropy())
+    }
+
+    /// Creates an empty mesh with an injected jitter source, for repeatable tests.
+    pub fn with_jitter(jitter: Jitter) -> Self {
+        Self::with_parts(DEFAULT_SPAN_CAPACITY, jitter)
+    }
+
+    fn with_parts(span_capacity: usize, jitter: Jitter) -> Self {
         Self {
             configs: HashMap::new(),
             states: HashMap::new(),
             spans: SpanBuffer::new(span_capacity),
             ids: IdGen::default(),
+            jitter,
         }
     }
 
@@ -632,6 +713,7 @@ impl ServiceMesh {
             states,
             spans,
             ids,
+            jitter,
         } = self;
         let (config, state, trace) = admit(configs, states, spans, ids, service, parent, clock)?;
         let started = clock();
@@ -674,7 +756,7 @@ impl ServiceMesh {
                         return Err(CallError::Failed(err));
                     }
 
-                    let delay = config.retry.backoff_ms(attempt - 1);
+                    let delay = config.retry.backoff_ms(attempt - 1, jitter);
                     let spent = end.saturating_sub(started);
                     if exhausts_deadline(config.deadline_ms, spent, delay) {
                         return Err(CallError::DeadlineExceeded {
@@ -742,6 +824,7 @@ impl ServiceMesh {
             states,
             spans,
             ids,
+            jitter,
         } = self;
         let (config, state, trace) = admit(configs, states, spans, ids, service, parent, clock)?;
 
@@ -811,7 +894,7 @@ impl ServiceMesh {
                         return Err(CallError::Failed(err));
                     }
 
-                    let delay = config.retry.backoff_ms(attempt - 1);
+                    let delay = config.retry.backoff_ms(attempt - 1, jitter);
                     if let Some(d) = deadline {
                         let left = d.saturating_duration_since(tokio::time::Instant::now());
                         if Duration::from_millis(delay) >= left {
@@ -907,18 +990,58 @@ mod tests {
     }
 
     #[test]
-    fn backoff_doubles_and_is_capped() {
+    fn ceiling_doubles_and_is_capped() {
         let p = policy();
-        assert_eq!(p.backoff_ms(0), 100);
-        assert_eq!(p.backoff_ms(1), 200);
-        assert_eq!(p.backoff_ms(2), 400);
-        assert_eq!(p.backoff_ms(3), 800);
-        assert_eq!(p.backoff_ms(4), 1_000);
-        assert_eq!(p.backoff_ms(200), 1_000);
+        assert_eq!(p.ceiling_ms(0), 100);
+        assert_eq!(p.ceiling_ms(1), 200);
+        assert_eq!(p.ceiling_ms(2), 400);
+        assert_eq!(p.ceiling_ms(3), 800);
+        assert_eq!(p.ceiling_ms(4), 1_000);
+        assert_eq!(p.ceiling_ms(200), 1_000);
     }
 
     #[test]
-    fn retry_succeeds_after_transient_failures_with_exponential_sleeps() {
+    fn backoff_stays_within_jittered_bounds_of_the_ceiling() {
+        let p = policy();
+        let mut jitter = Jitter::seeded(42);
+        for retry_index in [0, 1, 2, 3, 4, 200] {
+            let ceiling = p.ceiling_ms(retry_index);
+            for _ in 0..500 {
+                let delay = p.backoff_ms(retry_index, &mut jitter);
+                assert!(
+                    (ceiling / 2..=ceiling).contains(&delay),
+                    "retry {retry_index}: delay {delay} outside {}..={ceiling}",
+                    ceiling / 2
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn backoff_jitter_is_not_constant() {
+        let p = policy();
+        let mut jitter = Jitter::seeded(7);
+        let delays: std::collections::HashSet<u64> =
+            (0..50).map(|_| p.backoff_ms(3, &mut jitter)).collect();
+        assert!(
+            delays.len() > 1,
+            "jitter should spread delays across the range"
+        );
+    }
+
+    #[test]
+    fn same_seed_gives_same_backoff_sequence() {
+        let p = policy();
+        let run = |seed| {
+            let mut j = Jitter::seeded(seed);
+            (0..10).map(|i| p.backoff_ms(i, &mut j)).collect::<Vec<_>>()
+        };
+        assert_eq!(run(9), run(9));
+        assert_ne!(run(9), run(10));
+    }
+
+    #[test]
+    fn retry_succeeds_after_transient_failures_with_jittered_exponential_sleeps() {
         let sleeps = RefCell::new(Vec::new());
         let result: Result<u32, &str> = retry(
             policy(),
@@ -930,10 +1053,18 @@ mod tests {
                 }
             },
             |_| true,
+            &mut Jitter::seeded(1),
             |ms| sleeps.borrow_mut().push(ms),
         );
         assert_eq!(result, Ok(3));
-        assert_eq!(*sleeps.borrow(), vec![100, 200]);
+        let sleeps = sleeps.borrow();
+        assert_eq!(sleeps.len(), 2);
+        assert!((50..=100).contains(&sleeps[0]), "first sleep {}", sleeps[0]);
+        assert!(
+            (100..=200).contains(&sleeps[1]),
+            "second sleep {}",
+            sleeps[1]
+        );
     }
 
     #[test]
@@ -946,6 +1077,7 @@ mod tests {
                 Err("invalid input")
             },
             |e| *e != "invalid input",
+            &mut Jitter::seeded(1),
             |_| {},
         );
         assert_eq!(result, Err("invalid input"));
@@ -962,6 +1094,7 @@ mod tests {
                 Err(attempt)
             },
             |_| true,
+            &mut Jitter::seeded(1),
             |_| {},
         );
         assert_eq!(result, Err(3));
@@ -1008,6 +1141,31 @@ mod tests {
         assert_eq!(b.state(), CircuitState::Open);
         assert!(!b.allow(999));
         assert!(b.allow(1_000));
+    }
+
+    #[test]
+    fn unreported_probe_times_out_and_another_probe_is_admitted() {
+        let mut b = CircuitBreaker::new(1, 500).unwrap();
+        b.record_failure(0);
+        assert!(b.allow(500), "first probe starts at cooldown end");
+        assert!(!b.allow(999), "probe is still within its timeout");
+        assert!(b.allow(1_000), "probe that never reported must time out");
+        assert_eq!(b.state(), CircuitState::HalfOpen);
+        assert!(!b.allow(1_001), "the replacement probe is now in flight");
+        b.record_success();
+        assert_eq!(b.state(), CircuitState::Closed);
+        assert!(b.allow(1_002));
+    }
+
+    #[test]
+    fn breaker_stays_half_open_while_probe_is_in_flight_before_timeout() {
+        let mut b = CircuitBreaker::new(1, 500).unwrap();
+        b.record_failure(0);
+        assert!(b.allow(500));
+        for now in [500, 600, 900, 999] {
+            assert!(!b.allow(now), "no second probe at {now}");
+        }
+        assert_eq!(b.state(), CircuitState::HalfOpen);
     }
 
     #[test]
@@ -1394,14 +1552,14 @@ mod tests {
 
     #[test]
     fn deadline_stops_retries_before_the_budget_is_crossed() {
-        let mut mesh = ServiceMesh::new();
-        // Backoff is 100 ms, then 200 ms. With a 250 ms budget, the second
-        // retry would wait until 300 ms, so it must not start.
+        // With equal jitter every backoff is at least half the 100 ms ceiling, so
+        // a 40 ms budget leaves no room for any retry, whatever the jitter draws.
         let budgeted = ServiceConfig {
-            retry: RetryPolicy::new(5, 100, 1_000).unwrap(),
-            deadline_ms: Some(250),
+            retry: RetryPolicy::new(5, 100, 100).unwrap(),
+            deadline_ms: Some(40),
             ..config()
         };
+        let mut mesh = ServiceMesh::with_jitter(Jitter::seeded(7));
         mesh.register("svc", budgeted, 0).unwrap();
         let now = Cell::new(0u64);
         let clock = || now.get();
@@ -1427,12 +1585,8 @@ mod tests {
                 service: "svc".into()
             })
         );
-        assert_eq!(calls, 2);
-        assert_eq!(
-            sleeps,
-            vec![100],
-            "no backoff that would cross the deadline"
-        );
+        assert_eq!(calls, 1, "the retry's backoff would cross the deadline");
+        assert!(sleeps.is_empty());
     }
 
     #[test]
@@ -1557,6 +1711,7 @@ mod async_tests {
                 }
             },
             |_| true,
+            &mut Jitter::seeded(1),
             |ms| {
                 sleeps.borrow_mut().push(ms);
                 std::future::ready(())
@@ -1564,7 +1719,10 @@ mod async_tests {
         )
         .await;
         assert_eq!(result, Ok(3));
-        assert_eq!(*sleeps.borrow(), vec![100, 200]);
+        let sleeps = sleeps.borrow();
+        assert_eq!(sleeps.len(), 2);
+        assert!((50..=100).contains(&sleeps[0]), "first sleep {}", sleeps[0]);
+        assert!((100..=200).contains(&sleeps[1]), "second sleep {}", sleeps[1]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1573,6 +1731,7 @@ mod async_tests {
             RetryPolicy::new(3, 10, 10).unwrap(),
             |attempt| async move { Err(attempt) },
             |_| true,
+            &mut Jitter::seeded(1),
             |_| std::future::ready(()),
         )
         .await;
@@ -1669,14 +1828,14 @@ mod async_tests {
 
     #[tokio::test(start_paused = true)]
     async fn call_async_deadline_stops_before_a_backoff_that_crosses_it() {
-        let mut mesh = ServiceMesh::new();
-        // Backoff is 100 ms, then 200 ms. With a 250 ms budget, the second
-        // retry would wait until 300 ms, so it must not start.
+        // Equal jitter keeps every backoff at or above 50 ms, so a 40 ms budget
+        // stops the call before its first retry, whatever the jitter draws.
         let budgeted = ServiceConfig {
-            retry: RetryPolicy::new(5, 100, 1_000).unwrap(),
-            deadline_ms: Some(250),
+            retry: RetryPolicy::new(5, 100, 100).unwrap(),
+            deadline_ms: Some(40),
             ..config()
         };
+        let mut mesh = ServiceMesh::with_jitter(Jitter::seeded(7));
         mesh.register("svc", budgeted, 0).unwrap();
         let clock = || 0;
         let calls = Cell::new(0);
@@ -1703,8 +1862,8 @@ mod async_tests {
                 service: "svc".into()
             })
         );
-        assert_eq!(calls.get(), 2);
-        assert_eq!(*sleeps.borrow(), vec![100]);
+        assert_eq!(calls.get(), 1, "the retry's backoff would cross the deadline");
+        assert!(sleeps.borrow().is_empty());
     }
 
     #[tokio::test(start_paused = true)]

@@ -12,6 +12,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ServiceMesh::register` returns a typed `ResilienceError` (`DuplicateService`, `InvalidConfig { reason }`, `UnknownService`) instead of `&'static str`. `ServiceMesh::service_config` looks up a registered service's settings (#2165).
 - `ServiceConfig` has `attempt_timeout_ms` and `deadline_ms`. An attempt over its timeout is `CallError::TimedOut` and is not retried. A retry or backoff that would cross the deadline stops the call with `CallError::DeadlineExceeded`. This is a breaking change for code that builds `ServiceConfig` with a struct literal (#2166).
 - Optional `async` feature: `retry_async` and `ServiceMesh::call_async`. `call_async` cancels attempts that pass their timeout or the deadline, so a hung call cannot block its caller (#2167).
+### Mobile API (`contracts/mobile-api`)
+- Added a `mobile_sync_fuzz` fuzz target for the sync cursor. It checks that `next_seq` never moves backwards and never exceeds `latest_seq` (closes [#2152](https://github.com/TwinTrustMainstay/Mainstay/issues/2152))
+- Fixed: a `sync` or `pull_notifications` cursor past `latest_seq` now returns `ChangeNotFound` instead of a `next_seq` beyond the head (closes [#2152](https://github.com/TwinTrustMainstay/Mainstay/issues/2152))
+- Changed: `get_latest_seq` now takes the client address and requires a registered client. The call counts against the rate limit (closes [#2153](https://github.com/TwinTrustMainstay/Mainstay/issues/2153))
+- Added admin-only `suspend_client` (with reinstatement) and `deregister_client`, plus `is_client_suspended`. Suspended and deregistered clients get `ClientSuspended` (code 13) and cannot re-register until reinstated. Emits `CLI_SUSP` and `CLI_DEREG` (closes [#2154](https://github.com/TwinTrustMainstay/Mainstay/issues/2154))
+- Fixed: `set_rate_limit` now restarts every client's rate window under the new limit, so a tightened limit applies immediately. `RateWindow` gained an `epoch` field, so windows from earlier deployments need a reset before upgrade (closes [#2155](https://github.com/TwinTrustMainstay/Mainstay/issues/2155))
+### Engineer bonds (#2128-#2131)
+- `engineer-bond`: a slashed engineer may withdraw without reaching `RECOVERY_STREAK` once `SLASH_EXIT_SECS` (180 days) has passed since the most recent slash, so an admin key loss cannot lock the stake forever (closes [#2128](https://github.com/TwinTrustMainstay/Mainstay/issues/2128))
+- `engineer-bond`: a dispute that lapses after `DISPUTE_TIMEOUT_SECS` is recorded with outcome `TimedOut` and a `DisputeTimedOut` history event. It no longer emits `DisputeResolved`. `resolve_dispute` rejects `Pending` and `TimedOut` (`InvalidOutcome`) (closes [#2129](https://github.com/TwinTrustMainstay/Mainstay/issues/2129))
+- `engineer-bond`: `open_dispute` takes a positive `claimed_amount`, stored on the dispute. `slash` with a `dispute_id` is rejected with `ClaimExceeded` when the linked total would exceed the claim. Breaking change to the `open_dispute` signature (closes [#2130](https://github.com/TwinTrustMainstay/Mainstay/issues/2130))
+- `engineer-bond`: new admin `set_min_bond` changes the minimum for bonds opened afterwards. Existing bonds keep the floor they were opened under, so raising the minimum no longer forces existing bondholders to withdraw everything at once. New `bond_floor` view (closes [#2131](https://github.com/TwinTrustMainstay/Mainstay/issues/2131))
 
 ### Bridge and Marketplace contracts
 - Added the `bridge` contract (`contracts/bridge`): chain registration and per-chain transfer/address constraints, token allowlists, outbound token locking with destination nonces, M-of-N relayer-attested inbound releases with confirmation and replay checks, rolling outflow limits, and hash-time-locked atomic swaps (`create_swap`, `claim_swap`, and `refund_swap`).
@@ -21,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and hash-based maintenance evidence attachments to the lifecycle contract.
 
 ### Added
+- `sdk/rust`: a half-open `CircuitBreaker` whose probe never reports now admits a new probe after `cooldown_ms`, rather than refusing calls indefinitely (closes #2163)
+- `sdk/rust`: `RetryPolicy::backoff_ms` applies equal jitter and returns a delay in `ceiling/2..=ceiling` from an injected `Jitter` source. `retry` takes that source, and `RetryPolicy::ceiling_ms` keeps the deterministic ceiling. The `resilience` module is now exported from `mainstay_sdk`, where it was previously not compiled (closes #2162)
+- `mobile-api`: `parse_fields` now supports escaping. `\` escapes the next character, so a field name can contain a comma. A trailing backslash returns the new `MalformedFields` error, and `parse_fields` returns `Result<Vec<String>, MobileApiError>` (closes #2161)
+- `mobile-api`: fuzz target `mobile_api_version_fuzz` covers `parse_version` and `negotiate_version` and asserts that every negotiated version is in the supported list (closes #2160)
 - `lending`: `set_asset_registry_contract` and `set_lifecycle_contract` now emit events with the old and new contract addresses (closes [#2010](https://github.com/TwinTrustMainstay/Mainstay/issues/2010))
 - `lending`: `record_lien` now emits a `lien_cr` event with `asset_id` and `loan_id` (closes [#2007](https://github.com/TwinTrustMainstay/Mainstay/issues/2007))
 - `lending`: `release_lien` now emits a `lien_rl` event with `asset_id` and `loan_id` (closes [#2007](https://github.com/TwinTrustMainstay/Mainstay/issues/2007))
