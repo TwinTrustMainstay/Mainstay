@@ -117,4 +117,18 @@ mod tests {
             Err(ServingError::VersionAlreadyRegistered { model: "failure".into(), version: 1 })
         );
     }
+
+    #[test]
+    fn registry_rejects_non_finite_features() {
+        let mut reg = ModelRegistry::new();
+        reg.register("failure", 1, model()).unwrap();
+
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                reg.predict("failure", None, &[value]),
+                Err(ServingError::InvalidFeatures),
+                "feature value {value} must be rejected"
+            );
+        }
+    }
 }
