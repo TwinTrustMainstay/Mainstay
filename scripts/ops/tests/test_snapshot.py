@@ -5,6 +5,7 @@ import gzip
 import json
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from scripts.ops import snapshot
@@ -100,6 +101,30 @@ class RoundTripTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaisesRegex(SnapshotError, "orphan"):
                 snapshot.create_snapshot(bad, Path(tmp), network="testnet", now=NOW)
+
+    def test_interrupted_write_does_not_leave_final_snapshot_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            real_gzip_open = gzip.open
+
+            class InterruptedWriter:
+                def __enter__(self):
+                    self._writer = real_gzip_open(temporary_path, "wb", compresslevel=9)
+                    return self
+
+                def write(self, payload):
+                    self._writer.write(payload[:12])
+                    raise OSError("simulated disk full")
+
+                def __exit__(self, exc_type, exc, tb):
+                    self._writer.close()
+
+            temporary_path = out / "partial.tmp"
+            with mock.patch.object(gzip, "open", side_effect=lambda path, *args, **kwargs: InterruptedWriter()):
+                with self.assertRaisesRegex(OSError, "simulated disk full"):
+                    snapshot.create_snapshot(sample_state(), out, network="testnet", now=NOW)
+
+            self.assertFalse((out / "snapshot-20261016T000000Z.json.gz").exists())
 
 
 class IntegrityTests(unittest.TestCase):
