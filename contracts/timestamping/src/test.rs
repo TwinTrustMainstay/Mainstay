@@ -1,8 +1,10 @@
 extern crate std;
 
 use crate::{
-    ContractError, Timestamping, TimestampingClient, DEFAULT_RECORD_VALIDITY_SECS,
-    MAX_CLOCK_SKEW_SECS, MAX_HISTORY_ENTRIES, RENEWAL_DOMAIN, TSA_DOMAIN,
+    ContractError, Timestamping, TimestampingClient, DEFAULT_MAX_AUTHORITY_TERM_SECS,
+    DEFAULT_RECORD_VALIDITY_SECS, MAX_AUTHORITY_TERM_SECS, MAX_CLOCK_SKEW_SECS,
+    MAX_HISTORY_ENTRIES, MAX_RENEWALS_PER_RECORD, MIN_AUTHORITY_TERM_SECS, RENEWAL_DOMAIN,
+    TSA_DOMAIN,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use soroban_sdk::testutils::{Address as _, Ledger};
@@ -329,7 +331,7 @@ fn revocation_cannot_be_in_the_future_and_later_timestamps_survive() {
 fn authority_history_records_every_change() {
     let c = setup();
     let client = TimestampingClient::new(&c.env, &c.id);
-    client.renew_authority(&c.admin, &c.tsa_pub, &(NOW + TEN_YEARS * 2));
+    client.renew_authority(&c.admin, &c.tsa_pub, &(NOW + TEN_YEARS));
     client.revoke_authority(&c.admin, &c.tsa_pub, &NOW);
 
     let history = client.get_authority_history();
@@ -468,17 +470,238 @@ fn validity_bounds_and_admin_only_changes() {
     );
 }
 
+/// Issue #2104: the history is capped, but authority changes must keep working
+/// once it is full. Revocation in particular must always succeed.
 #[test]
-fn history_is_bounded() {
+fn history_is_bounded_and_revocation_succeeds_when_full() {
     let c = setup();
     let client = TimestampingClient::new(&c.env, &c.id);
-    // The setup already logged one event. Fill the rest with renewals.
-    for _ in 1..MAX_HISTORY_ENTRIES {
+    // The setup already logged one event. Push well past the cap.
+    for _ in 0..MAX_HISTORY_ENTRIES + 10 {
         client.renew_authority(&c.admin, &c.tsa_pub, &(NOW + TEN_YEARS));
     }
+    let history = client.get_authority_history();
+    assert_eq!(history.len(), MAX_HISTORY_ENTRIES);
     assert_eq!(
-        client.try_renew_authority(&c.admin, &c.tsa_pub, &(NOW + TEN_YEARS)),
-        Err(Ok(ContractError::HistoryFull))
+        history.get(history.len() - 1).unwrap().action,
+        symbol_short!("renewed")
+    );
+
+    // Emergency revocation must not be blocked by history growth.
+    client.revoke_authority(&c.admin, &c.tsa_pub, &NOW);
+    assert_eq!(client.get_authority(&c.tsa_pub).revoked_at, Some(NOW));
+    let history = client.get_authority_history();
+    assert_eq!(history.len(), MAX_HISTORY_ENTRIES);
+    assert_eq!(
+        history.get(history.len() - 1).unwrap().action,
+        symbol_short!("revoked")
+    );
+
+    // Adding a new authority also still works once the history is full.
+    let fresh = BytesN::from_array(&c.env, &[21u8; 32]);
+    client.add_authority(&c.admin, &fresh, &(NOW + TEN_YEARS));
+    assert!(client.try_get_authority(&fresh).is_ok());
+}
+
+/// Issue #2105: an all-zero hash is a placeholder, not content, so it is rejected.
+#[test]
+fn all_zero_record_hash_is_rejected() {
+    let c = setup();
+    let client = TimestampingClient::new(&c.env, &c.id);
+    let zero = [0u8; 32];
+    let zero_b = BytesN::from_array(&c.env, &zero);
+    let sig = sign(&c.tsa, &c.env, TSA_DOMAIN, 20, &zero, NOW);
+    assert_eq!(
+        client.try_submit_timestamp(&20, &zero_b, &NOW, &c.tsa_pub, &sig),
+        Err(Ok(ContractError::InvalidRecordHash))
+    );
+    assert!(client.try_get_timestamped_record(&20).is_err());
+
+    // Boundary: a hash with a single non-zero byte is accepted.
+    let mut almost = [0u8; 32];
+    almost[31] = 1;
+    let almost_b = BytesN::from_array(&c.env, &almost);
+    let sig_ok = sign(&c.tsa, &c.env, TSA_DOMAIN, 20, &almost, NOW);
+    client.submit_timestamp(&20, &almost_b, &NOW, &c.tsa_pub, &sig_ok);
+    assert!(client.is_timestamp_valid(&20));
+}
+
+/// Issue #2106: every renewal is kept with its authority and time, not overwritten.
+#[test]
+fn renewal_history_keeps_every_renewal() {
+    let c = setup();
+    let client = TimestampingClient::new(&c.env, &c.id);
+    let hash = [30u8; 32];
+    let hash_b = BytesN::from_array(&c.env, &hash);
+    client.submit_timestamp(
+        &30,
+        &hash_b,
+        &NOW,
+        &c.tsa_pub,
+        &sign(&c.tsa, &c.env, TSA_DOMAIN, 30, &hash, NOW),
+    );
+
+    // The creating authority renews twice, so the chain holds two entries.
+    let first_at = NOW + ONE_YEAR;
+    c.env.ledger().with_mut(|l| l.timestamp = first_at);
+    let sig1 = sign(&c.tsa, &c.env, RENEWAL_DOMAIN, 30, &hash, first_at);
+    client.renew_timestamp(&30, &first_at, &c.tsa_pub, &sig1);
+
+    let second_at = NOW + 2 * ONE_YEAR;
+    c.env.ledger().with_mut(|l| l.timestamp = second_at);
+    let sig2 = sign(&c.tsa, &c.env, RENEWAL_DOMAIN, 30, &hash, second_at);
+    client.renew_timestamp(&30, &second_at, &c.tsa_pub, &sig2);
+
+    let history = client.get_renewal_history(&30);
+    assert_eq!(history.len(), 2);
+    let r0 = history.get(0).unwrap();
+    assert_eq!(r0.authority, c.tsa_pub);
+    assert_eq!(r0.timestamp, first_at);
+    assert_eq!(r0.recorded_at, first_at);
+    assert_eq!(r0.signature, sig1);
+    let r1 = history.get(1).unwrap();
+    assert_eq!(r1.authority, c.tsa_pub);
+    assert_eq!(r1.timestamp, second_at);
+    assert_eq!(r1.signature, sig2);
+
+    // The record still shows only the latest renewal.
+    let rec = client.get_timestamped_record(&30);
+    assert_eq!(rec.renewal_count, 2);
+    assert_eq!(rec.renewal_signature, Some(sig2));
+    assert_eq!(rec.last_timestamp, second_at);
+
+    // Every renewal verifies against the authority that signed it.
+    assert!(client.verify_timestamp_signature(&30));
+
+    // A record that was never renewed has an empty history. An unknown record errors.
+    client.submit_timestamp(
+        &31,
+        &hash_b,
+        &NOW,
+        &c.tsa_pub,
+        &sign(&c.tsa, &c.env, TSA_DOMAIN, 31, &hash, NOW),
+    );
+    assert_eq!(client.get_renewal_history(&31).len(), 0);
+    assert_eq!(
+        client.try_get_renewal_history(&999),
+        Err(Ok(ContractError::RecordNotFound))
+    );
+}
+
+/// Issue #2106: the renewal list is bounded, and the cap is an explicit rejection.
+#[test]
+fn renewals_are_bounded_per_record() {
+    let c = setup();
+    let client = TimestampingClient::new(&c.env, &c.id);
+    let hash = [31u8; 32];
+    let hash_b = BytesN::from_array(&c.env, &hash);
+    client.submit_timestamp(
+        &32,
+        &hash_b,
+        &NOW,
+        &c.tsa_pub,
+        &sign(&c.tsa, &c.env, TSA_DOMAIN, 32, &hash, NOW),
+    );
+
+    for i in 1..=MAX_RENEWALS_PER_RECORD as u64 {
+        let ts = NOW + i;
+        c.env.ledger().with_mut(|l| l.timestamp = ts);
+        let sig = sign(&c.tsa, &c.env, RENEWAL_DOMAIN, 32, &hash, ts);
+        client.renew_timestamp(&32, &ts, &c.tsa_pub, &sig);
+    }
+    assert_eq!(
+        client.get_renewal_history(&32).len(),
+        MAX_RENEWALS_PER_RECORD
+    );
+
+    let ts = NOW + MAX_RENEWALS_PER_RECORD as u64 + 1;
+    c.env.ledger().with_mut(|l| l.timestamp = ts);
+    let sig = sign(&c.tsa, &c.env, RENEWAL_DOMAIN, 32, &hash, ts);
+    assert_eq!(
+        client.try_renew_timestamp(&32, &ts, &c.tsa_pub, &sig),
+        Err(Ok(ContractError::RenewalLimitReached))
+    );
+    assert_eq!(
+        client.get_renewal_history(&32).len(),
+        MAX_RENEWALS_PER_RECORD
+    );
+}
+
+/// Issue #2107: an authority cannot be extended beyond the maximum term from now.
+#[test]
+fn authority_term_is_capped_on_renewal() {
+    let c = setup();
+    let client = TimestampingClient::new(&c.env, &c.id);
+    assert_eq!(
+        client.get_max_authority_term(),
+        DEFAULT_MAX_AUTHORITY_TERM_SECS
+    );
+
+    // Exactly at the cap is accepted.
+    client.renew_authority(
+        &c.admin,
+        &c.tsa_pub,
+        &(NOW + DEFAULT_MAX_AUTHORITY_TERM_SECS),
+    );
+    // One second past the cap is rejected, and the stored value is unchanged.
+    assert_eq!(
+        client.try_renew_authority(
+            &c.admin,
+            &c.tsa_pub,
+            &(NOW + DEFAULT_MAX_AUTHORITY_TERM_SECS + 1)
+        ),
+        Err(Ok(ContractError::AuthorityTermTooLong))
+    );
+    assert_eq!(
+        client.get_authority(&c.tsa_pub).valid_until,
+        NOW + DEFAULT_MAX_AUTHORITY_TERM_SECS
+    );
+
+    // The cap is measured from the ledger time of the renewal.
+    let later = NOW + ONE_YEAR;
+    c.env.ledger().with_mut(|l| l.timestamp = later);
+    client.renew_authority(
+        &c.admin,
+        &c.tsa_pub,
+        &(later + DEFAULT_MAX_AUTHORITY_TERM_SECS),
+    );
+    assert_eq!(
+        client.try_renew_authority(
+            &c.admin,
+            &c.tsa_pub,
+            &(later + DEFAULT_MAX_AUTHORITY_TERM_SECS + 1)
+        ),
+        Err(Ok(ContractError::AuthorityTermTooLong))
+    );
+}
+
+/// Issue #2107: the cap is configurable by the admin, within fixed bounds.
+#[test]
+fn authority_term_cap_is_configurable_within_bounds() {
+    let c = setup();
+    let client = TimestampingClient::new(&c.env, &c.id);
+
+    assert_eq!(
+        client.try_set_max_authority_term(&c.admin, &(MIN_AUTHORITY_TERM_SECS - 1)),
+        Err(Ok(ContractError::InvalidAuthorityTerm))
+    );
+    assert_eq!(
+        client.try_set_max_authority_term(&c.admin, &(MAX_AUTHORITY_TERM_SECS + 1)),
+        Err(Ok(ContractError::InvalidAuthorityTerm))
+    );
+    client.set_max_authority_term(&c.admin, &ONE_YEAR);
+    assert_eq!(client.get_max_authority_term(), ONE_YEAR);
+
+    assert_eq!(
+        client.try_renew_authority(&c.admin, &c.tsa_pub, &(NOW + ONE_YEAR + 1)),
+        Err(Ok(ContractError::AuthorityTermTooLong))
+    );
+    client.renew_authority(&c.admin, &c.tsa_pub, &(NOW + ONE_YEAR));
+
+    let stranger = Address::generate(&c.env);
+    assert_eq!(
+        client.try_set_max_authority_term(&stranger, &ONE_YEAR),
+        Err(Ok(ContractError::UnauthorizedAdmin))
     );
 }
 
