@@ -103,6 +103,19 @@ mod tests {
     }
 
     #[test]
+    fn default_prediction_tracks_latest_registration_and_explicit_version_is_pinned() {
+        let mut reg = ModelRegistry::new();
+        reg.register("failure", 1, model()).unwrap();
+        let v1 = reg.predict("failure", Some(1), &[0.0]).unwrap();
+        assert_eq!(reg.predict("failure", None, &[0.0]).unwrap(), v1);
+
+        reg.register("failure", 2, model()).unwrap();
+        assert_eq!(reg.latest_version("failure"), Some(2));
+        assert_eq!(reg.predict("failure", None, &[0.0]).unwrap(), reg.predict("failure", Some(2), &[0.0]).unwrap());
+        assert_eq!(reg.predict("failure", Some(1), &[0.0]).unwrap(), v1);
+    }
+
+    #[test]
     fn errors_are_reported() {
         let mut reg = ModelRegistry::new();
         reg.register("failure", 1, model()).unwrap();
