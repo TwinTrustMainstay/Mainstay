@@ -50,6 +50,12 @@ pub const MAX_HISTORY: u32 = 50;
 /// Maximum length in bytes of a dispute reason.
 pub const MAX_REASON_LEN: u32 = 256;
 
+/// Schema version written into every [`BondEvent`]. Indexers read it to choose the decoder.
+///
+/// Bump it when the layout or meaning of a history entry changes. Old entries keep the version
+/// they were written with, so decoders must handle every version they can still encounter.
+pub const HISTORY_SCHEMA_VERSION: u32 = 1;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -86,6 +92,12 @@ pub enum ContractError {
     InvalidOutcome = 15,
     /// The slash would push the dispute's linked total above the amount it claims.
     ClaimExceeded = 16,
+    /// The contract is paused; state-changing calls are blocked until it is unpaused.
+    Paused = 17,
+    /// No history entry exists at the given index.
+    EntryNotFound = 18,
+    /// The history entry at the given index is not a poor job, so it cannot be contested.
+    NotAPoorJob = 19,
 }
 
 /// Outcome recorded when a dispute is resolved.
@@ -154,11 +166,18 @@ pub struct Dispute {
     pub reason: String,
     /// Hash of the off-chain evidence supporting the dispute.
     pub evidence_hash: BytesN<32>,
+    /// Copy of the poor-job history entry this dispute contests. Holds one entry for an
+    /// engineer dispute and none for an admin dispute. It is a copy, so the audit record
+    /// survives later history truncation. (`Option` is not used here because the SDK does
+    /// not support `Option` of a contract struct as a field.)
+    pub contested_entry: Vec<BondEvent>,
 }
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BondEvent {
+    /// Layout version of this entry. See [`HISTORY_SCHEMA_VERSION`].
+    pub schema_version: u32,
     pub kind: EventKind,
     pub amount: i128,
     pub timestamp: u64,
@@ -178,6 +197,7 @@ pub enum DataKey {
     History(Address),
     Dispute(Address, u32),
     HistoryDropped(Address),
+    Paused,
 }
 
 #[contract]
@@ -193,6 +213,20 @@ fn stored_admin(env: &Env) -> Address {
 fn require_stored_admin(env: &Env, admin: &Address) {
     if require_admin(admin, &stored_admin(env)).is_err() {
         panic_with_error!(env, ContractError::UnauthorizedAdmin);
+    }
+}
+
+fn is_paused(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get(&DataKey::Paused)
+        .unwrap_or(false)
+}
+
+/// Blocks a state-changing call while the contract is paused.
+fn ensure_not_paused(env: &Env) {
+    if is_paused(env) {
+        panic_with_error!(env, ContractError::Paused);
     }
 }
 
@@ -248,6 +282,59 @@ fn save_dispute(env: &Env, engineer: &Address, dispute: &Dispute) {
     extend_persistent_ttl(env, key);
 }
 
+fn validate_reason(env: &Env, reason: &String) {
+    if reason.is_empty() {
+        panic_with_error!(env, ContractError::EmptyReason);
+    }
+    if reason.len() > MAX_REASON_LEN {
+        panic_with_error!(env, ContractError::ReasonTooLong);
+    }
+}
+
+fn load_history(env: &Env, engineer: &Address) -> Vec<BondEvent> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::History(engineer.clone()))
+        .unwrap_or_else(|| Vec::new(env))
+}
+
+/// Writes a new open dispute for an existing bond and returns its identifier. Callers are
+/// responsible for authorization, pause checks and reason validation.
+fn start_dispute(
+    env: &Env,
+    engineer: &Address,
+    opened_by: Address,
+    reason: String,
+    evidence_hash: BytesN<32>,
+    claimed: i128,
+    contested_entry: Vec<BondEvent>,
+) -> u32 {
+    let mut bond = load_existing_bond(env, engineer);
+    if bond.dispute_open {
+        panic_with_error!(env, ContractError::DisputeAlreadyOpen);
+    }
+    bond.dispute_count += 1;
+    bond.dispute_open = true;
+    bond.dispute_opened_at = env.ledger().timestamp();
+    save_bond(env, engineer, &bond);
+    save_dispute(
+        env,
+        engineer,
+        &Dispute {
+            id: bond.dispute_count,
+            outcome: DisputeOutcome::Pending,
+            slashed_total: 0,
+            claimed,
+            opened_by,
+            reason,
+            evidence_hash,
+            contested_entry,
+        },
+    );
+    record(env, engineer, EventKind::DisputeOpened, 0);
+    bond.dispute_count
+}
+
 fn record(env: &Env, engineer: &Address, kind: EventKind, amount: i128) {
     let key = DataKey::History(engineer.clone());
     let mut history: Vec<BondEvent> = env
@@ -270,6 +357,7 @@ fn record(env: &Env, engineer: &Address, kind: EventKind, amount: i128) {
         );
     }
     history.push_back(BondEvent {
+        schema_version: HISTORY_SCHEMA_VERSION,
         kind,
         amount,
         timestamp: env.ledger().timestamp(),
@@ -296,6 +384,7 @@ impl EngineerBond {
 
     /// Locks `amount` tokens from the engineer as a performance bond.
     pub fn post_bond(env: Env, engineer: Address, amount: i128) {
+        ensure_not_paused(&env);
         engineer.require_auth();
         if amount <= 0 {
             panic_with_error!(&env, ContractError::InvalidAmount);
@@ -342,6 +431,7 @@ impl EngineerBond {
     /// The engineer must already have a bond.
     pub fn record_performance(env: Env, admin: Address, engineer: Address, good: bool) {
         require_stored_admin(&env, &admin);
+        ensure_not_paused(&env);
         let mut bond = load_existing_bond(&env, &engineer);
         if good {
             bond.good_streak = bond.good_streak.saturating_add(1);
@@ -369,55 +459,80 @@ impl EngineerBond {
         claimed_amount: i128,
     ) -> u32 {
         require_stored_admin(&env, &admin);
+        ensure_not_paused(&env);
         if claimed_amount <= 0 {
             panic_with_error!(&env, ContractError::InvalidAmount);
         }
-        if reason.is_empty() {
-            panic_with_error!(&env, ContractError::EmptyReason);
-        }
-        if reason.len() > MAX_REASON_LEN {
-            panic_with_error!(&env, ContractError::ReasonTooLong);
-        }
-        let mut bond = load_existing_bond(&env, &engineer);
-        if bond.dispute_open {
-            panic_with_error!(&env, ContractError::DisputeAlreadyOpen);
-        }
-        bond.dispute_count += 1;
-        bond.dispute_open = true;
-        bond.dispute_opened_at = env.ledger().timestamp();
-        save_bond(&env, &engineer, &bond);
-        save_dispute(
+        validate_reason(&env, &reason);
+        let dispute_id = start_dispute(
             &env,
             &engineer,
-            &Dispute {
-                id: bond.dispute_count,
-                outcome: DisputeOutcome::Pending,
-                slashed_total: 0,
-                claimed: claimed_amount,
-                opened_by: admin.clone(),
-                reason: reason.clone(),
-                evidence_hash: evidence_hash.clone(),
-            },
+            admin.clone(),
+            reason.clone(),
+            evidence_hash.clone(),
+            claimed_amount,
+            Vec::new(&env),
         );
-        record(&env, &engineer, EventKind::DisputeOpened, 0);
 
         env.events().publish(
             (symbol_short!("disp_opn"),),
             (
                 engineer,
-                bond.dispute_count,
+                dispute_id,
                 admin,
                 reason,
                 evidence_hash,
                 claimed_amount,
             ),
         );
-        bond.dispute_count
+        dispute_id
+    }
+
+    /// Lets an engineer contest a poor job recorded against them. Opens a dispute that
+    /// references the history entry at `entry_index` (as returned by `get_history` at the
+    /// time of the call). The entry must be a `PoorJob`. A copy of it is stored with the
+    /// dispute.
+    ///
+    /// The dispute uses the same flow as [`EngineerBond::open_dispute`]: it blocks withdrawal
+    /// and slashing until the admin closes it with `resolve_dispute`. Only one dispute can be
+    /// open at a time. The engineer must already have a bond. Emits `perf_cnt`.
+    pub fn open_performance_dispute(
+        env: Env,
+        engineer: Address,
+        entry_index: u32,
+        reason: String,
+        evidence_hash: BytesN<32>,
+    ) -> u32 {
+        engineer.require_auth();
+        ensure_not_paused(&env);
+        validate_reason(&env, &reason);
+        let entry = load_history(&env, &engineer)
+            .get(entry_index)
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::EntryNotFound));
+        if entry.kind != EventKind::PoorJob {
+            panic_with_error!(&env, ContractError::NotAPoorJob);
+        }
+        let dispute_id = start_dispute(
+            &env,
+            &engineer,
+            engineer.clone(),
+            reason.clone(),
+            evidence_hash.clone(),
+            0,
+            Vec::from_array(&env, [entry]),
+        );
+
+        env.events().publish(
+            (symbol_short!("perf_cnt"),),
+            (engineer, dispute_id, entry_index, reason, evidence_hash),
+        );
+        dispute_id
     }
 
     /// Closes an open dispute and records its outcome.
     pub fn resolve_dispute(env: Env, admin: Address, engineer: Address, outcome: DisputeOutcome) {
         require_stored_admin(&env, &admin);
+        ensure_not_paused(&env);
         if matches!(outcome, DisputeOutcome::Pending | DisputeOutcome::TimedOut) {
             panic_with_error!(&env, ContractError::InvalidOutcome);
         }
@@ -460,6 +575,7 @@ impl EngineerBond {
         dispute_id: Option<u32>,
     ) {
         require_stored_admin(&env, &admin);
+        ensure_not_paused(&env);
         if amount <= 0 {
             panic_with_error!(&env, ContractError::InvalidAmount);
         }
@@ -505,6 +621,7 @@ impl EngineerBond {
     /// [`RECOVERY_STREAK`], unless [`SLASH_EXIT_SECS`] has passed since the most recent slash.
     /// A non-zero remaining bond must stay at or above the minimum.
     pub fn withdraw_bond(env: Env, engineer: Address, amount: i128) {
+        ensure_not_paused(&env);
         engineer.require_auth();
         if amount <= 0 {
             panic_with_error!(&env, ContractError::InvalidAmount);
@@ -548,6 +665,32 @@ impl EngineerBond {
             .publish((symbol_short!("bond_wdrw"),), (engineer, amount));
     }
 
+    /// Halts every state-changing call: posting, performance records, disputes, slashing and
+    /// withdrawals. Read-only functions stay available. Admin only.
+    pub fn pause(env: Env, admin: Address) {
+        require_stored_admin(&env, &admin);
+        env.storage().instance().set(&DataKey::Paused, &true);
+        env.events().publish(
+            (symbol_short!("bond_pau"),),
+            (admin, env.ledger().timestamp()),
+        );
+    }
+
+    /// Lifts a pause set by [`EngineerBond::pause`]. Admin only.
+    pub fn unpause(env: Env, admin: Address) {
+        require_stored_admin(&env, &admin);
+        env.storage().instance().set(&DataKey::Paused, &false);
+        env.events().publish(
+            (symbol_short!("bond_unp"),),
+            (admin, env.ledger().timestamp()),
+        );
+    }
+
+    /// Returns whether state-changing calls are currently blocked.
+    pub fn is_paused(env: Env) -> bool {
+        is_paused(&env)
+    }
+
     /// True when the engineer's bond meets the minimum and no dispute is open.
     pub fn is_bonded(env: Env, engineer: Address) -> bool {
         let bond = load_bond(&env, &engineer);
@@ -559,10 +702,29 @@ impl EngineerBond {
     }
 
     pub fn get_history(env: Env, engineer: Address) -> Vec<BondEvent> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::History(engineer))
-            .unwrap_or_else(|| Vec::new(&env))
+        load_history(&env, &engineer)
+    }
+
+    /// Returns up to `limit` history entries for the engineer, oldest first, starting at
+    /// `offset`. `limit` is capped at [`MAX_HISTORY`]. An `offset` at or past the end of the
+    /// history returns an empty vector.
+    pub fn get_history_page(
+        env: Env,
+        engineer: Address,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<BondEvent> {
+        let history = load_history(&env, &engineer);
+        let mut page = Vec::new(&env);
+        let end = offset
+            .saturating_add(limit.min(MAX_HISTORY))
+            .min(history.len());
+        let mut index = offset;
+        while index < end {
+            page.push_back(history.get(index).unwrap());
+            index += 1;
+        }
+        page
     }
 
     /// Number of history entries dropped for this engineer because of [`MAX_HISTORY`].
