@@ -358,7 +358,7 @@ Errors returned by the `timestamping` contract (`contracts/timestamping`).
 | 21 | `AuctionModeMismatch` | The action does not match the auction's mode. Use `place_bid` for open auctions and `commit_bid`/`reveal_bid` for sealed ones. |
 | 22 | `BidLimitReached` | The auction already holds the maximum of 100 bids. |
 
-Status values written by the contract: `Active`, `Passed`, `Rejected`, `NoQuorum`, `Executed` are governance proposal states, and `Valid`, `GracePeriod`, `HardExpired`, `Revoked`, `NotFound`, `Suspended`, `Expired` mirror the engineer registry's credential states. Auction status values are `Open`, `Unawarded`, `Awarded`, `Disputed`, and `Resolved`.
+Status values written by the contract: `Active`, `Passed`, `Rejected`, `NoQuorum`, `Executed`, `Cancelled` are governance proposal states, and `Valid`, `GracePeriod`, `HardExpired`, `Revoked`, `NotFound`, `Suspended`, `Expired` mirror the engineer registry's credential states. Auction status values are `Open`, `Unawarded`, `Awarded`, `Disputed`, and `Resolved`.
 
 ### Resolution guidance
 
@@ -404,6 +404,14 @@ The `governance` contract implements voting shares, proposals, quorum-based voti
 | 22 | `MintCapExceeded` | `mint_shares` would push the current one-day epoch past its cap. The cap is 10% of supply at the epoch's first mint, with a floor of 1,000 shares. |
 | 23 | `ProposalExpired` | The passed proposal was not executed within `execution_window_secs` after its execution delay ended. The proposal stays `Passed` and can no longer be executed. Create a new proposal to apply the change. |
 | 24 | `VoteWeightTooLow` | The voter's weight is below 0.01% (`MIN_VOTE_WEIGHT_BPS` = 1 bps) of total shares at proposal creation. Such votes cannot take one of the 500 vote slots. |
+| 25 | `TokenNotConfigured` | A treasury operation ran before the admin called `set_token`. |
+| 26 | `TreasuryNotEmpty` | `set_token` was called while the treasury still holds funds. The token can only change when the treasury is empty. |
+| 27 | `GuardiansNotConfigured` | `cancel_passed_proposal` was called before the admin set a guardian set with `set_guardians`. |
+| 28 | `InvalidGuardianSet` | The guardian set is empty or has more than 10 members, contains duplicates, or the threshold is zero or above the number of guardians. |
+| 29 | `NotGuardian` | A cancellation signer is not in the guardian set, or appears more than once in the signer list. |
+| 30 | `GuardianThresholdNotMet` | Fewer distinct guardians signed the cancellation than the configured threshold. |
+| 31 | `ReasonRequired` | The cancellation reason is empty or longer than 256 bytes. |
+| 32 | `ProposalCancelled` | The proposal was cancelled by the guardians. It cannot be cancelled again or executed. |
 
 
 | `InsufficientShares` | Ask an admin to mint shares, or acquire them with `transfer_shares`. Proposals need at least `min_proposal_shares`. |
