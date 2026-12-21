@@ -250,6 +250,41 @@ class RetentionTests(unittest.TestCase):
             with self.assertRaises(SnapshotError):
                 snapshot.prune_snapshots(Path(tmp), keep=0)
 
+    def test_prune_counts_only_verified_snapshots_toward_keep(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            for day in range(1, 4):
+                when = dt.datetime(2026, 10, day, tzinfo=dt.timezone.utc)
+                snapshot.create_snapshot(sample_state(), out, network="testnet", now=when)
+            corrupt = out / "snapshot-20261004T000000Z.json.gz"
+            corrupt.write_bytes(b"not a gzip snapshot")
+
+            removed = snapshot.prune_snapshots(out, keep=2)
+
+            remaining = sorted(path.name for path in out.glob("snapshot-*.json.gz"))
+        self.assertEqual(len(removed), 1)
+        self.assertEqual(
+            remaining,
+            [
+                "snapshot-20261002T000000Z.json.gz",
+                "snapshot-20261003T000000Z.json.gz",
+                "snapshot-20261004T000000Z.json.gz",
+            ],
+        )
+
+    def test_prune_refuses_to_delete_when_fewer_than_keep_verify(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            valid = snapshot.create_snapshot(sample_state(), out, network="testnet", now=NOW)
+            corrupt = out / "snapshot-20261017T000000Z.json.gz"
+            corrupt.write_bytes(b"not a gzip snapshot")
+
+            with self.assertRaisesRegex(SnapshotError, "verify"):
+                snapshot.prune_snapshots(out, keep=2)
+
+            self.assertTrue(valid.exists())
+            self.assertTrue(corrupt.exists())
+
 
 class CliTests(unittest.TestCase):
     def test_create_and_verify_end_to_end(self):
