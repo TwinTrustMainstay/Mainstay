@@ -9,7 +9,9 @@
 //! Recovery rules:
 //! - A poor outcome resets the engineer's good-job streak to zero.
 //! - Once an engineer has been slashed, withdrawals are blocked until the streak reaches
-//!   [`RECOVERY_STREAK`]. Good performance is what restores withdrawal rights.
+//!   [`RECOVERY_STREAK`]. Good performance is what restores withdrawal rights. If the streak
+//!   never recovers (for example, the admin key is lost), withdrawal is allowed once
+//!   [`SLASH_EXIT_SECS`] has passed since the most recent slash.
 //! - An open dispute blocks withdrawal and makes the engineer not bonded. A dispute lapses
 //!   after [`DISPUTE_TIMEOUT_SECS`] so an unresolved dispute cannot lock the stake forever.
 //! - Slashing is refused while a dispute is open. A slash may be linked to a resolved dispute.
@@ -28,6 +30,15 @@ pub const RECOVERY_STREAK: u32 = 3;
 
 /// Seconds an open dispute blocks withdrawal before it lapses (30 days).
 pub const DISPUTE_TIMEOUT_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// Seconds after the most recent slash that a slashed engineer may withdraw without reaching
+/// [`RECOVERY_STREAK`] (180 days).
+///
+/// Recovery normally depends on the admin recording good jobs. If the admin key is lost or
+/// the admin is removed, that record can never be written, so without this exit a slashed
+/// engineer's stake would be locked forever. Once this window has passed since the last
+/// slash, the streak requirement no longer applies. See `docs/threat-model.md` (EB-01).
+pub const SLASH_EXIT_SECS: u64 = 180 * 24 * 60 * 60;
 
 /// Retention limit: maximum history entries kept per engineer.
 ///
@@ -77,12 +88,16 @@ pub enum ContractError {
     EmptyReason = 13,
     /// Dispute reason exceeds [`MAX_REASON_LEN`] bytes.
     ReasonTooLong = 14,
+    /// The requested outcome cannot be set by an admin (`Pending` or `TimedOut`).
+    InvalidOutcome = 15,
+    /// The slash would push the dispute's linked total above the amount it claims.
+    ClaimExceeded = 16,
     /// The contract is paused; state-changing calls are blocked until it is unpaused.
-    Paused = 15,
+    Paused = 17,
     /// No history entry exists at the given index.
-    EntryNotFound = 16,
+    EntryNotFound = 18,
     /// The history entry at the given index is not a poor job, so it cannot be contested.
-    NotAPoorJob = 17,
+    NotAPoorJob = 19,
 }
 
 /// Outcome recorded when a dispute is resolved.
@@ -96,6 +111,10 @@ pub enum DisputeOutcome {
     Upheld = 1,
     /// The complaint was rejected; the engineer was cleared.
     Dismissed = 2,
+    /// The dispute lapsed after [`DISPUTE_TIMEOUT_SECS`] without an admin decision. Set by the
+    /// contract, never by [`EngineerBond::resolve_dispute`]. Distinct from `Dismissed`: a
+    /// timeout is not a finding that the engineer was cleared.
+    TimedOut = 3,
 }
 
 #[contracttype]
@@ -109,6 +128,7 @@ pub enum EventKind {
     PoorJob = 4,
     DisputeOpened = 5,
     DisputeResolved = 6,
+    DisputeTimedOut = 7,
 }
 
 #[contracttype]
@@ -122,6 +142,8 @@ pub struct Bond {
     pub dispute_opened_at: u64,
     /// Identifier of the most recently opened dispute; `0` if none has ever been opened.
     pub dispute_count: u32,
+    /// Ledger timestamp of the most recent slash; `0` if the engineer was never slashed.
+    pub last_slashed_at: u64,
 }
 
 /// A dispute against an engineer. `outcome` is `Pending` until it is resolved.
@@ -135,6 +157,9 @@ pub struct Dispute {
     pub outcome: DisputeOutcome,
     /// Total amount slashed and linked to this dispute.
     pub slashed_total: i128,
+    /// Amount the dispute claims, fixed when it opens. Slashes linked to this dispute may not
+    /// push `slashed_total` above it.
+    pub claimed: i128,
     /// Admin address that opened the dispute.
     pub opened_by: Address,
     /// Human-readable reason for the dispute.
@@ -166,6 +191,9 @@ pub enum DataKey {
     Treasury,
     MinBond,
     Bond(Address),
+    /// Minimum a bond must keep when partially withdrawing. Fixed when the bond is opened
+    /// from zero, so later changes to `MinBond` do not apply to it.
+    BondFloor(Address),
     History(Address),
     Dispute(Address, u32),
     HistoryDropped(Address),
@@ -222,6 +250,7 @@ fn load_bond(env: &Env, engineer: &Address) -> Bond {
             dispute_open: false,
             dispute_opened_at: 0,
             dispute_count: 0,
+            last_slashed_at: 0,
         })
 }
 
@@ -277,6 +306,7 @@ fn start_dispute(
     opened_by: Address,
     reason: String,
     evidence_hash: BytesN<32>,
+    claimed: i128,
     contested_entry: Vec<BondEvent>,
 ) -> u32 {
     let mut bond = load_existing_bond(env, engineer);
@@ -294,6 +324,7 @@ fn start_dispute(
             id: bond.dispute_count,
             outcome: DisputeOutcome::Pending,
             slashed_total: 0,
+            claimed,
             opened_by,
             reason,
             evidence_hash,
@@ -362,12 +393,38 @@ impl EngineerBond {
         token_client(&env).transfer(&engineer, &env.current_contract_address(), &amount);
 
         let mut bond = load_bond(&env, &engineer);
+        if bond.staked == 0 {
+            // Opening a bond (or reopening one fully withdrawn) adopts the minimum in force now.
+            let key = DataKey::BondFloor(engineer.clone());
+            env.storage().persistent().set(&key, &min_bond(&env));
+            extend_persistent_ttl(&env, key);
+        }
         bond.staked += amount;
         save_bond(&env, &engineer, &bond);
         record(&env, &engineer, EventKind::Posted, amount);
 
         env.events()
             .publish((symbol_short!("bond_post"),), (engineer, amount));
+    }
+
+    /// Sets the minimum bond for bonds opened from now on. Existing bonds keep the minimum
+    /// they were opened under; see [`EngineerBond::bond_floor`].
+    pub fn set_min_bond(env: Env, admin: Address, new_min: i128) {
+        require_stored_admin(&env, &admin);
+        if new_min < 0 {
+            panic_with_error!(&env, ContractError::InvalidAmount);
+        }
+        env.storage().instance().set(&DataKey::MinBond, &new_min);
+        env.events()
+            .publish((symbol_short!("min_set"),), (admin, new_min));
+    }
+
+    /// The minimum an engineer's bond must keep when partially withdrawing.
+    ///
+    /// Bonds opened before the minimum last changed keep their original floor. A bond that
+    /// predates floor tracking falls back to the current minimum.
+    pub fn bond_floor(env: Env, engineer: Address) -> i128 {
+        bond_floor_of(&env, &engineer)
     }
 
     /// Records the outcome of a job. A good job extends the streak, a poor one resets it.
@@ -389,18 +446,23 @@ impl EngineerBond {
     /// Opens a dispute against the engineer and returns its identifier.
     ///
     /// Blocks withdrawal until it is resolved or lapses after [`DISPUTE_TIMEOUT_SECS`]. The
-    /// reason, evidence hash and acting admin are stored with the dispute and emitted. The
-    /// reason must be non-empty and at most [`MAX_REASON_LEN`] bytes. The engineer must already
-    /// have a bond.
+    /// reason, evidence hash, acting admin and `claimed_amount` are stored with the dispute and
+    /// emitted. The reason must be non-empty and at most [`MAX_REASON_LEN`] bytes. The claimed
+    /// amount must be positive; slashes linked to this dispute cannot exceed it. The engineer
+    /// must already have a bond.
     pub fn open_dispute(
         env: Env,
         admin: Address,
         engineer: Address,
         reason: String,
         evidence_hash: BytesN<32>,
+        claimed_amount: i128,
     ) -> u32 {
         require_stored_admin(&env, &admin);
         ensure_not_paused(&env);
+        if claimed_amount <= 0 {
+            panic_with_error!(&env, ContractError::InvalidAmount);
+        }
         validate_reason(&env, &reason);
         let dispute_id = start_dispute(
             &env,
@@ -408,12 +470,20 @@ impl EngineerBond {
             admin.clone(),
             reason.clone(),
             evidence_hash.clone(),
+            claimed_amount,
             Vec::new(&env),
         );
 
         env.events().publish(
             (symbol_short!("disp_opn"),),
-            (engineer, dispute_id, admin, reason, evidence_hash),
+            (
+                engineer,
+                dispute_id,
+                admin,
+                reason,
+                evidence_hash,
+                claimed_amount,
+            ),
         );
         dispute_id
     }
@@ -448,6 +518,7 @@ impl EngineerBond {
             engineer.clone(),
             reason.clone(),
             evidence_hash.clone(),
+            0,
             Vec::from_array(&env, [entry]),
         );
 
@@ -462,6 +533,9 @@ impl EngineerBond {
     pub fn resolve_dispute(env: Env, admin: Address, engineer: Address, outcome: DisputeOutcome) {
         require_stored_admin(&env, &admin);
         ensure_not_paused(&env);
+        if matches!(outcome, DisputeOutcome::Pending | DisputeOutcome::TimedOut) {
+            panic_with_error!(&env, ContractError::InvalidOutcome);
+        }
         let mut bond = load_bond(&env, &engineer);
         if !bond.dispute_open {
             panic_with_error!(&env, ContractError::NoOpenDispute);
@@ -491,7 +565,8 @@ impl EngineerBond {
     ///
     /// Blocked while a dispute is open; the dispute must be resolved first. When `dispute_id`
     /// is given, the slash is linked to that dispute and added to its `slashed_total`. The
-    /// dispute must exist for this engineer.
+    /// dispute must exist for this engineer, and the linked total may not exceed the dispute's
+    /// `claimed` amount (`ClaimExceeded`).
     pub fn slash(
         env: Env,
         admin: Address,
@@ -513,6 +588,9 @@ impl EngineerBond {
         }
         if let Some(id) = dispute_id {
             let mut dispute = load_dispute(&env, &engineer, id);
+            if dispute.slashed_total + amount > dispute.claimed {
+                panic_with_error!(&env, ContractError::ClaimExceeded);
+            }
             dispute.slashed_total += amount;
             save_dispute(&env, &engineer, &dispute);
         }
@@ -520,6 +598,7 @@ impl EngineerBond {
         bond.staked -= amount;
         bond.slashed_total += amount;
         bond.good_streak = 0;
+        bond.last_slashed_at = env.ledger().timestamp();
         save_bond(&env, &engineer, &bond);
 
         let treasury: Address = env
@@ -539,7 +618,8 @@ impl EngineerBond {
     /// Blocked while a dispute is open, until [`DISPUTE_TIMEOUT_SECS`] has passed since it was
     /// opened. After that deadline the dispute lapses and withdrawal is allowed; its outcome
     /// stays `Pending`. After any slash, requires a good-job streak of at least
-    /// [`RECOVERY_STREAK`]. A non-zero remaining bond must stay at or above the minimum.
+    /// [`RECOVERY_STREAK`], unless [`SLASH_EXIT_SECS`] has passed since the most recent slash.
+    /// A non-zero remaining bond must stay at or above the minimum.
     pub fn withdraw_bond(env: Env, engineer: Address, amount: i128) {
         ensure_not_paused(&env);
         engineer.require_auth();
@@ -552,18 +632,27 @@ impl EngineerBond {
             if env.ledger().timestamp() < deadline {
                 panic_with_error!(&env, ContractError::DisputeOpen);
             }
+            let mut dispute = load_dispute(&env, &engineer, bond.dispute_count);
+            dispute.outcome = DisputeOutcome::TimedOut;
+            save_dispute(&env, &engineer, &dispute);
+
             bond.dispute_open = false;
             bond.dispute_opened_at = 0;
-            record(&env, &engineer, EventKind::DisputeResolved, 0);
+            record(&env, &engineer, EventKind::DisputeTimedOut, 0);
+            env.events()
+                .publish((symbol_short!("disp_tmo"),), (engineer.clone(), dispute.id));
         }
         if amount > bond.staked {
             panic_with_error!(&env, ContractError::InsufficientBond);
         }
         if bond.slashed_total > 0 && bond.good_streak < RECOVERY_STREAK {
-            panic_with_error!(&env, ContractError::RecoveryIncomplete);
+            let exit_at = bond.last_slashed_at.saturating_add(SLASH_EXIT_SECS);
+            if env.ledger().timestamp() < exit_at {
+                panic_with_error!(&env, ContractError::RecoveryIncomplete);
+            }
         }
         let remaining = bond.staked - amount;
-        if remaining > 0 && remaining < min_bond(&env) {
+        if remaining > 0 && remaining < bond_floor_of(&env, &engineer) {
             panic_with_error!(&env, ContractError::BelowMinimumBond);
         }
 
@@ -605,7 +694,7 @@ impl EngineerBond {
     /// True when the engineer's bond meets the minimum and no dispute is open.
     pub fn is_bonded(env: Env, engineer: Address) -> bool {
         let bond = load_bond(&env, &engineer);
-        !bond.dispute_open && bond.staked > 0 && bond.staked >= min_bond(&env)
+        !bond.dispute_open && bond.staked > 0 && bond.staked >= bond_floor_of(&env, &engineer)
     }
 
     pub fn get_bond(env: Env, engineer: Address) -> Bond {
@@ -649,4 +738,11 @@ impl EngineerBond {
 
 fn min_bond(env: &Env) -> i128 {
     env.storage().instance().get(&DataKey::MinBond).unwrap_or(0)
+}
+
+fn bond_floor_of(env: &Env, engineer: &Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::BondFloor(engineer.clone()))
+        .unwrap_or_else(|| min_bond(env))
 }
