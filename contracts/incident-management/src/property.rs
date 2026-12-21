@@ -208,9 +208,9 @@ fn run_sequence(ops: &[Op]) {
             }
             Op::Postmortem { id, empty_cause } => {
                 let cause = String::from_str(&env, if empty_cause { "" } else { "Pump seal" });
-                let expected = model_at(&model, id).is_some_and(|m| {
-                    !empty_cause && matches!(m.status, Status::Resolved | Status::Closed)
-                });
+                // A Closed incident's records are immutable, so only Resolved accepts a postmortem.
+                let expected = model_at(&model, id)
+                    .is_some_and(|m| !empty_cause && m.status == Status::Resolved);
                 let ok = client.try_record_postmortem(&admin, &id, &cause).is_ok();
                 assert_eq!(ok, expected, "record_postmortem({id}, empty={empty_cause})");
                 if ok {
