@@ -8,6 +8,9 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 soroban-sdk = { workspace = true }
+# Software Ed25519 verification. The host `ed25519_verify` traps on a bad
+# signature, so it cannot return a typed result.
+ed25519-dalek = { version = "2.2.0", default-features = false }
 
 [dev-dependencies]
 soroban-sdk = { version = "22.0.0", features = ["testutils"] }
