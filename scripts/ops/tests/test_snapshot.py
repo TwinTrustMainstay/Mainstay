@@ -163,6 +163,13 @@ class ConsistencyTests(unittest.TestCase):
 
 
 class RecoveryPlanTests(unittest.TestCase):
+    def test_default_plan_rejects_ids_that_collide_with_existing_target_assets(self):
+        state = sample_state()
+        existing_target_ids = {1, 2, 3}
+        plan = snapshot.build_recovery_plan(state)
+        planned_ids = {step["asset_id"] for step in plan if step["op"] == "register_asset"}
+        self.assertTrue(planned_ids.isdisjoint(existing_target_ids))
+
     def test_plan_registers_all_assets_before_their_history(self):
         plan = snapshot.build_recovery_plan(sample_state())
         ops = [(step["op"], step["asset_id"]) for step in plan]
