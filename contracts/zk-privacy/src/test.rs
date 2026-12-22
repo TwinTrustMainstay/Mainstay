@@ -1,5 +1,5 @@
 use crate::prover::{
-    blinding_from_seed, commit_value, prove_adequacy, prove_membership, prove_opening,
+    blinding_from_seed, commit_value, prove_adequacy, prove_membership, prove_opening, ProverError,
 };
 use crate::{
     BitProof, ContractError, MembershipProof, RangeProof, ZkPrivacy, ZkPrivacyClient,
@@ -112,7 +112,7 @@ fn maintenance_proof_hides_engineer_and_stores_record() {
         &rec_blind,
         &r22,
         &seed(&env, 5),
-    );
+    ).unwrap();
 
     assert!(client.verify_membership(&9, &record, &proof));
     let submitter = Address::generate(&env);
@@ -149,7 +149,7 @@ fn membership_proof_fails_for_unregistered_engineer_or_wrong_asset() {
         &rec_blind,
         &r11,
         &seed(&env, 6),
-    );
+    ).unwrap();
     assert!(!client.verify_membership(&9, &stranger, &bogus));
     let submitter = Address::generate(&env);
     client.set_maintenance_submitter(&admin, &submitter, &true);
@@ -170,7 +170,7 @@ fn membership_proof_fails_for_unregistered_engineer_or_wrong_asset() {
         &rec_blind2,
         &r22,
         &seed(&env, 8),
-    );
+    ).unwrap();
     assert!(client.verify_membership(&9, &record, &proof));
     assert!(!client.verify_membership(&10, &record, &proof));
 }
@@ -210,7 +210,7 @@ fn maintenance_submission_rejects_unauthorised_caller() {
         &rec_blind,
         &engineer,
         &seed(&env, 5),
-    );
+    ).unwrap();
     let stranger = Address::generate(&env);
 
     // A valid proof from an account that is not authorised is rejected.
@@ -461,6 +461,29 @@ fn roster_is_admin_only_and_bounded() {
 }
 
 #[test]
+fn prover_rejects_malformed_roster_and_verifier_rejects_short_proof() {
+    let (env, id, admin) = setup();
+    let client = ZkPrivacyClient::new(&env, &id);
+    let blind = blinding_from_seed(&env, &seed(&env, 7), b"member");
+    let record = commit_value(&env, 1, &blind);
+    let empty = Vec::new(&env);
+    assert_eq!(
+        prove_membership(&env, 1, &record, &empty, 0, &blind, &blind, &seed(&env, 8)),
+        Err(ProverError::EmptyRoster)
+    );
+    let roster = Vec::from_array(&env, [commit_value(&env, 1, &blind)]);
+    assert_eq!(
+        prove_membership(&env, 1, &record, &roster, 1, &blind, &blind, &seed(&env, 8)),
+        Err(ProverError::RosterIndexOutOfRange)
+    );
+    let proof = prove_membership(&env, 1, &record, &roster, 0, &blind, &blind, &seed(&env, 8)).unwrap();
+    let mut short = proof.clone();
+    short.branches.pop_back();
+    assert!(!client.verify_membership(&1, &record, &short));
+    let _ = (id, admin);
+}
+
+#[test]
 fn membership_verification_cpu_cost_fits_transaction_budget() {
     let (env, id, admin) = setup();
     let client = ZkPrivacyClient::new(&env, &id);
@@ -483,7 +506,7 @@ fn membership_verification_cpu_cost_fits_transaction_budget() {
         &rec_blind,
         &roster_blinds.get(last).unwrap(),
         &seed(&env, 5),
-    );
+    ).unwrap();
 
     env.cost_estimate().budget().reset_unlimited();
     assert!(client.verify_membership(&1, &record, &proof));

@@ -20,6 +20,13 @@ use crate::primitives::{
 };
 use crate::{BitProof, MembershipProof, OrBranch, RangeProof, SchnorrProof, MAX_ROSTER};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProverError {
+    EmptyRoster,
+    RosterTooLarge,
+    RosterIndexOutOfRange,
+}
+
 /// Derives a scalar from the seed, bound to the statement transcript `stmt`,
 /// a per-use `label`, and an index.
 fn draw(seed: &BytesN<32>, stmt: &Transcript, label: &[u8], idx: u32) -> Fr {
@@ -93,10 +100,11 @@ pub fn prove_membership(
     record_blinding: &Fr,
     roster_blinding: &Fr,
     seed: &BytesN<32>,
-) -> MembershipProof {
+) -> Result<MembershipProof, ProverError> {
     let n = roster.len();
-    assert!(n > 0 && n <= MAX_ROSTER, "roster size out of range");
-    assert!(index < n, "roster index out of range");
+    if n == 0 { return Err(ProverError::EmptyRoster); }
+    if n > MAX_ROSTER { return Err(ProverError::RosterTooLarge); }
+    if index >= n { return Err(ProverError::RosterIndexOutOfRange); }
 
     let bases = Bases::derive(env);
     let bls = env.crypto().bls12_381();
@@ -178,7 +186,7 @@ pub fn prove_membership(
             z: zs.get(j).unwrap().to_bytes(),
         });
     }
-    MembershipProof { branches }
+    Ok(MembershipProof { branches })
 }
 
 /// Proves `threshold <= value < threshold + 2^RANGE_BITS` for the commitment
