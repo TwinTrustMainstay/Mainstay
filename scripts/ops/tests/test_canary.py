@@ -169,6 +169,24 @@ class RolloutTests(unittest.TestCase):
 
 
 class StatePersistenceTests(unittest.TestCase):
+    def test_concurrent_state_writes_use_distinct_temporary_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "canary-state.json"
+            first = new_state()
+            second = new_state()
+            observed = []
+
+            def replace(source, destination):
+                observed.append(Path(source))
+                Path(source).unlink()
+
+            with mock.patch.object(canary.os, "replace", side_effect=replace):
+                canary.save_state(first, path)
+                canary.save_state(second, path)
+
+        self.assertEqual(len(observed), 2)
+        self.assertEqual(len(set(observed)), 2)
+
     def test_state_round_trips_through_disk(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "deploy" / "canary-state.json"
