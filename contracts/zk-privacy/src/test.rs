@@ -520,6 +520,7 @@ fn membership_verification_cpu_cost_fits_transaction_budget() {
     env.cost_estimate().budget().reset_unlimited();
     assert!(client.verify_membership(&1, &record, &proof));
     let cpu = env.cost_estimate().budget().cpu_instruction_cost();
+    println!("MAX_ROSTER={MAX_ROSTER} membership verification CPU instructions: {cpu}");
     assert!(
         cpu < 100_000_000,
         "membership verify uses {cpu} CPU instructions"
