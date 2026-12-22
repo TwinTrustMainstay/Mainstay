@@ -208,8 +208,8 @@ class DiffAndDigestTests(unittest.TestCase):
         self.assertEqual(config.diff_environments(self.envs["testnet"], self.envs["testnet"]), {})
 
     def test_new_unlisted_environment_field_is_included_in_diff(self):
-        source = config.Environment(**{**self.envs["staging"].__dict__, "future_setting": "source"})
-        target = config.Environment(**{**self.envs["mainnet"].__dict__, "future_setting": "target"})
+        source = type("ExtendedEnvironment", (), {**self.envs["staging"].__dict__, "future_setting": "source"})()
+        target = type("ExtendedEnvironment", (), {**self.envs["mainnet"].__dict__, "future_setting": "target"})()
 
         changes = config.diff_environments(source, target)
 
