@@ -117,4 +117,33 @@ mod tests {
             Err(ServingError::VersionAlreadyRegistered { model: "failure".into(), version: 1 })
         );
     }
+
+    #[test]
+    fn registry_rejects_non_finite_features() {
+        let mut reg = ModelRegistry::new();
+        reg.register("failure", 1, model()).unwrap();
+
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                reg.predict("failure", None, &[value]),
+                Err(ServingError::InvalidFeatures),
+                "feature value {value} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ModelRegistry persistence support"]
+    fn registry_manifest_round_trip_preserves_registered_versions() {
+        let mut original = ModelRegistry::new();
+        original.register("failure", 1, model()).unwrap();
+        original.register("failure", 2, model()).unwrap();
+
+        let serialized = original.serialize_with_manifest().unwrap();
+        let restored = ModelRegistry::load_with_manifest(&serialized).unwrap();
+
+        assert_eq!(restored.latest_version("failure"), Some(2));
+        assert_eq!(restored.list(), original.list());
+        assert!(restored.predict("failure", Some(1), &[15.0]).is_ok());
+    }
 }

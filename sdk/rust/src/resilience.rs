@@ -22,6 +22,42 @@
 //! `call_async` also cancels an attempt that outlives its timeout or the
 //! call's deadline. Async callers should use the `_async` functions. Use the
 //! blocking ones only outside an async runtime.
+//!
+//! # Composing resilience controls
+//!
+//! [`ServiceMesh::call`] checks the rate limit first, then the circuit breaker.
+//! If both admit the call, it invokes the operation and records its result in
+//! the breaker. A retryable failure repeats the operation after backoff, subject
+//! to the breaker and deadline checks.
+//!
+//! ```
+//! use mainstay_sdk::resilience::{CallError, Jitter, RetryPolicy, ServiceConfig, ServiceMesh};
+//!
+//! let mut mesh = ServiceMesh::with_jitter(Jitter::seeded(7));
+//! mesh.register(
+//!     "inventory",
+//!     ServiceConfig {
+//!         retry: RetryPolicy { max_attempts: 2, base_delay_ms: 1, max_delay_ms: 1 },
+//!         failure_threshold: 3,
+//!         cooldown_ms: 100,
+//!         rate_capacity: 5,
+//!         rate_per_second: 10,
+//!         attempt_timeout_ms: None,
+//!         deadline_ms: None,
+//!     },
+//!     0,
+//! ).unwrap();
+//!
+//! let result: Result<&str, CallError<&str>> = mesh.call(
+//!     "inventory",
+//!     None,
+//!     &|| 0,
+//!     &mut |_| {},
+//!     |_| Ok("available"),
+//!     |_| false,
+//! );
+//! assert_eq!(result.unwrap(), "available");
+//! ```
 
 use std::collections::HashMap;
 #[cfg(feature = "async")]
@@ -1199,6 +1235,20 @@ mod tests {
         assert!(bucket.try_acquire(60_000));
         assert!(bucket.try_acquire(60_000));
         assert!(!bucket.try_acquire(60_000));
+    }
+
+    #[test]
+    fn token_bucket_accumulates_fractional_refills_at_low_rate() {
+        let mut bucket = TokenBucket::new(2, 1, 0).unwrap(); // one token per second
+        assert!(bucket.try_acquire(0));
+        assert!(bucket.try_acquire(0));
+        assert!(!bucket.try_acquire(0));
+
+        // Sub-token intervals must accumulate instead of being discarded.
+        for now in [100, 200, 300, 400, 500, 600, 700, 800, 900] {
+            assert!(!bucket.try_acquire(now), "only {now}ms elapsed");
+        }
+        assert!(bucket.try_acquire(1_000));
     }
 
     #[test]
