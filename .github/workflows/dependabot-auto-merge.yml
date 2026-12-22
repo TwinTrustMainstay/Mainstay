@@ -24,7 +24,19 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Enable auto-merge for patch and minor updates
+      - name: Verify target branch requires status checks
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          checks=$(gh api "repos/$REPOSITORY/branches/$BASE_REF/protection/required_status_checks" --jq '.contexts | length' 2>/dev/null || echo 0)
+          if [ "$checks" -lt 1 ]; then
+            echo "Target branch has no required status checks; refusing auto-merge."
+            exit 1
+          fi
+
+      - name: Enable auto-merge for named update types
         if: |
           steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
           steps.metadata.outputs.update-type == 'version-update:semver-minor'

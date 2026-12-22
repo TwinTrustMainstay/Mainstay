@@ -54,9 +54,6 @@ jobs:
             --keep 0
           python3 -m scripts.ops.snapshot verify snapshots/snapshot-*.json.gz
 
-      - name: Upload snapshot
-        uses: actions/upload-artifact@v4
-        with:
-          name: state-snapshot-${{ github.run_id }}
-          path: snapshots/
-          retention-days: 90
+      # Full contract state stays in the configured encrypted backup bucket.
+      - name: Confirm snapshot was created locally
+        run: ls -lh snapshots/

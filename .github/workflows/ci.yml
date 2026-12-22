@@ -12,6 +12,23 @@ permissions:
   contents: read
 
 jobs:
+  script-test-coverage:
+    name: Ensure shell and Python test scripts run in CI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check test scripts are referenced by workflows
+        shell: bash
+        run: |
+          missing=0
+          while IFS= read -r script; do
+            if ! rg -F -q "$script" .github/workflows; then
+              echo "Not referenced by CI: $script"
+              missing=1
+            fi
+          done < <(find scripts -type f \( -name 'test*.sh' -o -name 'test*.py' \) | sort)
+          exit "$missing"
+
   backup-sanitizer:
     name: Backup Sanitizer
     runs-on: ubuntu-latest
@@ -25,6 +42,14 @@ jobs:
 
       - name: Test backup sanitizer
         run: bash scripts/tests/test-sanitize-backup.sh
+      - name: Test backup tooling
+        run: bash scripts/test_backup_tooling.sh
+      - name: Test restore dry run
+        run: bash scripts/test-restore-dry-run.sh
+      - name: Test network config export
+        run: python3 scripts/test_export_network_config.py
+      - name: Test monitoring history length
+        run: bash scripts/monitoring/test-history-len.sh
 
   test:
     name: Test Workspace
@@ -55,6 +80,9 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-
+
+      - name: Check dependency licenses and sources
+        uses: EmbarkStudios/cargo-deny-action@v2
 
       - name: Run workspace tests
         run: cargo test --workspace --locked
