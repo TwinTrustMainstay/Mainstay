@@ -17,7 +17,7 @@ pub enum ServingError {
 }
 
 /// Metadata describing one registered model version.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModelInfo {
     pub name: String,
     pub version: u32,
