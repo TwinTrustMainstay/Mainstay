@@ -20,6 +20,13 @@ use crate::primitives::{
 };
 use crate::{BitProof, MembershipProof, OrBranch, RangeProof, SchnorrProof, MAX_ROSTER};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProverError {
+    EmptyRoster,
+    RosterTooLarge,
+    RosterIndexOutOfRange,
+}
+
 /// Derives a scalar from the seed, bound to the statement transcript `stmt`,
 /// a per-use `label`, and an index.
 fn draw(seed: &BytesN<32>, stmt: &Transcript, label: &[u8], idx: u32) -> Fr {
@@ -32,6 +39,21 @@ fn draw(seed: &BytesN<32>, stmt: &Transcript, label: &[u8], idx: u32) -> Fr {
 /// commitment that needs its own blinding.
 pub fn blinding_from_seed(env: &Env, seed: &BytesN<32>, label: &[u8]) -> Fr {
     let stmt = Transcript::new(env, b"blinding");
+    draw(seed, &stmt, label, 0)
+}
+
+/// Derives a proof-scoped blinding. Callers must use a fresh, secret seed for
+/// every proof; this domain separation prevents accidental cross-statement reuse.
+pub fn blinding_for_statement(
+    env: &Env,
+    seed: &BytesN<32>,
+    proof_type: &[u8],
+    asset_id: u64,
+    statement: &[u8],
+    label: &[u8],
+) -> Fr {
+    let mut stmt = Transcript::new(env, b"proof-blinding");
+    stmt.absorb(proof_type).absorb_u64(asset_id).absorb(statement);
     draw(seed, &stmt, label, 0)
 }
 
@@ -93,10 +115,17 @@ pub fn prove_membership(
     record_blinding: &Fr,
     roster_blinding: &Fr,
     seed: &BytesN<32>,
-) -> MembershipProof {
+) -> Result<MembershipProof, ProverError> {
     let n = roster.len();
-    assert!(n > 0 && n <= MAX_ROSTER, "roster size out of range");
-    assert!(index < n, "roster index out of range");
+    if n == 0 { return Err(ProverError::EmptyRoster); }
+    if n > MAX_ROSTER { return Err(ProverError::RosterTooLarge); }
+    if index >= n { return Err(ProverError::RosterIndexOutOfRange); }
+
+    let mut seed_statement = Transcript::new(env, b"membership-seed");
+    seed_statement.absorb_u64(asset_id).absorb(&record.to_array());
+    for entry in roster.iter() {
+        seed_statement.absorb(&entry.to_array());
+    }
 
     let bases = Bases::derive(env);
     let bls = env.crypto().bls12_381();
@@ -125,7 +154,7 @@ pub fn prove_membership(
 
     for j in 0..n {
         if j == index {
-            k_real = draw(seed, &stmt, b"mem-k", j);
+            k_real = draw(seed, &seed_statement, b"membership-mem-k", j);
             a_pts.push_back(bls.g1_mul(&bases.h, &k_real));
             es.push_back(zero(env));
             zs.push_back(zero(env));
@@ -133,8 +162,8 @@ pub fn prove_membership(
         }
         // Simulated branch: choose e_j and z_j, then set A_j = z_j·H - e_j·D_j.
         let diff = bls.g1_add(&record_pt, &neg_qs.get(j).unwrap());
-        let e_j = draw(seed, &stmt, b"mem-e", j);
-        let z_j = draw(seed, &stmt, b"mem-z", j);
+        let e_j = draw(seed, &seed_statement, b"membership-mem-e", j);
+        let z_j = draw(seed, &seed_statement, b"membership-mem-z", j);
         let a_j = bls.g1_add(
             &bls.g1_mul(&bases.h, &z_j),
             &bls.g1_mul(&diff, &fr_mul(env, &e_j, &neg)),
@@ -178,7 +207,7 @@ pub fn prove_membership(
             z: zs.get(j).unwrap().to_bytes(),
         });
     }
-    MembershipProof { branches }
+    Ok(MembershipProof { branches })
 }
 
 /// Proves `threshold <= value < threshold + 2^RANGE_BITS` for the commitment
@@ -195,6 +224,9 @@ pub fn prove_adequacy(
     if value < threshold {
         return None;
     }
+    let _proof_seed_scope = blinding_for_statement(
+        env, seed, b"adequacy", asset_id, &threshold.to_be_bytes(), b"range-scope",
+    );
     let surplus = value - threshold;
     if RANGE_BITS < 64 && surplus >= (1u64 << RANGE_BITS) {
         return None;
@@ -205,7 +237,7 @@ pub fn prove_adequacy(
     let c = bases.commit(env, &scalar_from_u64(env, value), blinding);
     let neg_g = bls.g1_mul(&bases.g, &neg_one(env));
 
-    let mut stmt = Transcript::new(env, b"range-stmt");
+    let mut stmt = Transcript::new(env, b"adequacy-range-stmt");
     stmt.absorb_u64(asset_id)
         .absorb_point(&c)
         .absorb_u64(threshold);

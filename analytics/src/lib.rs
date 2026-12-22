@@ -21,4 +21,4 @@ pub mod ranking;
 pub mod schedule;
 pub mod serving;
 
-pub use logistic::{ConvergenceReport, LogisticModel, TrainConfig, TrainError};
+pub use logistic::{ConvergenceReport, LogisticModel, TrainConfig, TrainError, TrainingManifest};

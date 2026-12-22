@@ -78,6 +78,10 @@ pub enum ContractError {
     SessionInProgress = 11,
     /// The caller is not an authorised maintenance submitter.
     UnauthorizedSubmitter = 12,
+    /// A commitment is already present in the roster.
+    DuplicateRosterCommitment = 13,
+    /// A supplied roster or proof vector has an invalid length.
+    MalformedProofInput = 14,
 }
 
 #[contracttype]
@@ -241,7 +245,7 @@ pub fn verify_membership_proof(
     proof: &MembershipProof,
 ) -> bool {
     let n = neg_roster.len();
-    if n == 0 || proof.branches.len() != n {
+    if n == 0 || n > MAX_ROSTER || proof.branches.len() != n {
         return false;
     }
     let bls = env.crypto().bls12_381();
@@ -324,6 +328,9 @@ fn verify_bit_sum(
     threshold: u64,
     bit_commitments: &Vec<BytesN<96>>,
 ) -> bool {
+    if bit_commitments.len() != RANGE_BITS {
+        return false;
+    }
     let bls = env.crypto().bls12_381();
     let mut points = Vec::new(env);
     let mut weights = Vec::new(env);

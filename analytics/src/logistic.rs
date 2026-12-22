@@ -56,6 +56,15 @@ pub struct LogisticModel {
     bias: f64,
     /// Optimisation state captured when training stopped.
     pub convergence: ConvergenceReport,
+    /// Provenance for the training data and configuration.
+    pub training_manifest: TrainingManifest,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrainingManifest {
+    pub input_hash: String,
+    pub row_count: usize,
+    pub config: TrainConfig,
 }
 
 impl LogisticModel {
@@ -148,7 +157,21 @@ impl LogisticModel {
             final_loss,
             loss_change,
         };
-        Ok(Self { means, scales, weights, bias, convergence })
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::{Hash, Hasher};
+        for row in xs {
+            row.len().hash(&mut hasher);
+            for value in row {
+                value.to_bits().hash(&mut hasher);
+            }
+        }
+        ys.hash(&mut hasher);
+        let training_manifest = TrainingManifest {
+            input_hash: format!("{:016x}", hasher.finish()),
+            row_count: xs.len(),
+            config: cfg,
+        };
+        Ok(Self { means, scales, weights, bias, convergence, training_manifest })
     }
 
     /// Probability that the positive class applies. `None` if `x` has the wrong length
