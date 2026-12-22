@@ -176,6 +176,14 @@ class IntegrityTests(unittest.TestCase):
             with self.assertRaises(SnapshotError):
                 snapshot.read_snapshot(path)
 
+    def test_verify_rejects_snapshot_renamed_to_a_different_timestamp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = snapshot.create_snapshot(sample_state(), Path(tmp), network="testnet", now=NOW)
+            renamed = path.with_name("snapshot-20261017T000000Z.json.gz")
+            path.rename(renamed)
+            with self.assertRaisesRegex(SnapshotError, "timestamp.*filename"):
+                snapshot.verify_snapshot(renamed)
+
 
 class ConsistencyTests(unittest.TestCase):
     def test_history_referencing_another_asset_is_flagged(self):

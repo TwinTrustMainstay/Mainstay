@@ -154,6 +154,9 @@ jobs:
       - name: terraform fmt -check
         run: terraform fmt -check -recursive terraform/
 
+      - name: Backups bucket security regression checks
+        run: python3 -m unittest discover -s terraform/tests -v
+
       - name: terraform validate
         run: |
           for dir in terraform terraform/modules/api-server; do
