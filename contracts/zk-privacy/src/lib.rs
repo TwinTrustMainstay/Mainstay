@@ -389,7 +389,7 @@ impl ZkPrivacy {
             return Err(ContractError::RosterFull);
         }
         if roster.iter().any(|existing| existing == commitment) {
-            return Err(ContractError::DuplicateRosterCommitment);
+            return Err(ContractError::InvalidProof);
         }
         let mut neg = load_roster(&env, DataKey::NegRoster);
         let bls = env.crypto().bls12_381();

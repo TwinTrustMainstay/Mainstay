@@ -64,6 +64,12 @@ class FormatTests(unittest.TestCase):
         self.assertNotIn(SEED, line)
         self.assertIn(jsonlog.REDACTED, line)
 
+    def test_bearer_token_in_message_is_redacted(self):
+        token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature"
+        line = jsonlog.format_record("INFO", "svc", "evt", message=f"request failed: Bearer {token}", now=T0)
+        self.assertNotIn(token, line)
+        self.assertIn(jsonlog.REDACTED, line)
+
 
 class ParseTests(unittest.TestCase):
     def test_valid_record_parses(self):
@@ -183,6 +189,20 @@ class RetentionTests(unittest.TestCase):
     def test_retention_must_be_positive(self):
         with self.assertRaises(LogError):
             jsonlog.apply_retention(self.dir, retention_days=0, now=self.now)
+
+    def test_retention_uses_record_timestamp_when_file_mtime_disagrees(self):
+        old = self.dir / "old-record.jsonl"
+        old.write_text(record_line("INFO", "svc", "evt", self.now - dt.timedelta(days=40)) + "\n")
+        recent = self.dir / "recent-record.jsonl"
+        recent.write_text(record_line("INFO", "svc", "evt", self.now - dt.timedelta(days=3)) + "\n")
+        current_mtime = self.now.timestamp()
+        os.utime(old, (current_mtime, current_mtime))
+        stale_mtime = current_mtime - 90 * 86400
+        os.utime(recent, (stale_mtime, stale_mtime))
+
+        removed = jsonlog.apply_retention(self.dir, retention_days=30, now=self.now, dry_run=True)
+
+        self.assertEqual(removed, [old])
 
 
 class EmitterIntegrationTests(unittest.TestCase):

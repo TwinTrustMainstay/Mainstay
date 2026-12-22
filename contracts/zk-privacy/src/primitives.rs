@@ -58,7 +58,9 @@ pub fn scalar_from_bytes(env: &Env, b: &BytesN<32>) -> Fr {
 }
 
 pub fn point_from_bytes(b: &BytesN<96>) -> G1Affine {
-    G1Affine::from_bytes(b.clone())
+    let point = G1Affine::from_bytes(b.clone());
+    assert!(point.is_in_subgroup(), "point is not in prime-order subgroup");
+    point
 }
 
 pub fn zero(env: &Env) -> Fr {

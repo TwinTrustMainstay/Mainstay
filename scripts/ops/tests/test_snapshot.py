@@ -3,8 +3,11 @@
 import datetime as dt
 import gzip
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from scripts.ops import snapshot
@@ -94,12 +97,47 @@ class RoundTripTests(unittest.TestCase):
             with self.assertRaisesRegex(SnapshotError, "already exists"):
                 snapshot.create_snapshot(sample_state(), Path(tmp), network="testnet", now=NOW)
 
+    def test_two_snapshots_with_same_timestamp_get_distinct_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            first = snapshot.create_snapshot(sample_state(), out, network="testnet", now=NOW)
+            second = snapshot.create_snapshot(sample_state(), out, network="testnet", now=NOW)
+
+            self.assertNotEqual(first, second)
+            self.assertTrue(first.exists())
+            self.assertTrue(second.exists())
+            self.assertEqual(len(list(out.glob("snapshot-*.json.gz"))), 2)
+
     def test_inconsistent_state_is_refused_at_creation(self):
         bad = sample_state()
         bad["maintenance"]["9"] = {"history": [{"task": "X"}]}
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaisesRegex(SnapshotError, "orphan"):
                 snapshot.create_snapshot(bad, Path(tmp), network="testnet", now=NOW)
+
+    def test_interrupted_write_does_not_leave_final_snapshot_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            real_gzip_open = gzip.open
+
+            class InterruptedWriter:
+                def __enter__(self):
+                    self._writer = real_gzip_open(temporary_path, "wb", compresslevel=9)
+                    return self
+
+                def write(self, payload):
+                    self._writer.write(payload[:12])
+                    raise OSError("simulated disk full")
+
+                def __exit__(self, exc_type, exc, tb):
+                    self._writer.close()
+
+            temporary_path = out / "partial.tmp"
+            with mock.patch.object(gzip, "open", side_effect=lambda path, *args, **kwargs: InterruptedWriter()):
+                with self.assertRaisesRegex(OSError, "simulated disk full"):
+                    snapshot.create_snapshot(sample_state(), out, network="testnet", now=NOW)
+
+            self.assertFalse((out / "snapshot-20261016T000000Z.json.gz").exists())
 
 
 class IntegrityTests(unittest.TestCase):
@@ -140,6 +178,14 @@ class IntegrityTests(unittest.TestCase):
             with self.assertRaises(SnapshotError):
                 snapshot.read_snapshot(path)
 
+    def test_verify_rejects_snapshot_renamed_to_a_different_timestamp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = snapshot.create_snapshot(sample_state(), Path(tmp), network="testnet", now=NOW)
+            renamed = path.with_name("snapshot-20261017T000000Z.json.gz")
+            path.rename(renamed)
+            with self.assertRaisesRegex(SnapshotError, "timestamp.*filename"):
+                snapshot.verify_snapshot(renamed)
+
 
 class ConsistencyTests(unittest.TestCase):
     def test_history_referencing_another_asset_is_flagged(self):
@@ -163,6 +209,13 @@ class ConsistencyTests(unittest.TestCase):
 
 
 class RecoveryPlanTests(unittest.TestCase):
+    def test_default_plan_rejects_ids_that_collide_with_existing_target_assets(self):
+        state = sample_state()
+        existing_target_ids = {1, 2, 3}
+        plan = snapshot.build_recovery_plan(state)
+        planned_ids = {step["asset_id"] for step in plan if step["op"] == "register_asset"}
+        self.assertTrue(planned_ids.isdisjoint(existing_target_ids))
+
     def test_plan_registers_all_assets_before_their_history(self):
         plan = snapshot.build_recovery_plan(sample_state())
         ops = [(step["op"], step["asset_id"]) for step in plan]
@@ -218,12 +271,78 @@ class RetentionTests(unittest.TestCase):
             removed = snapshot.prune_snapshots(out, keep=2)
             remaining = sorted(p.name for p in out.glob("snapshot-*.json.gz"))
         self.assertEqual(len(removed), 3)
+
+
+class SharedLockTests(unittest.TestCase):
+    def test_second_snapshot_run_fails_fast_while_shared_lock_is_held(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backup = write_backup(root / "backup")
+            output = root / "snapshots"
+            lock_path = root / ".mainstay-ops.lock"
+
+            with snapshot.shared_ops_lock(lock_path):
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "scripts.ops.snapshot",
+                        "create",
+                        "--backup-dir",
+                        str(backup),
+                        "--out-dir",
+                        str(output),
+                        "--network",
+                        "testnet",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("lock", result.stderr.lower())
         self.assertEqual(remaining, ["snapshot-20261004T000000Z.json.gz", "snapshot-20261005T000000Z.json.gz"])
 
     def test_prune_rejects_keep_below_one(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(SnapshotError):
                 snapshot.prune_snapshots(Path(tmp), keep=0)
+
+    def test_prune_counts_only_verified_snapshots_toward_keep(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            for day in range(1, 4):
+                when = dt.datetime(2026, 10, day, tzinfo=dt.timezone.utc)
+                snapshot.create_snapshot(sample_state(), out, network="testnet", now=when)
+            corrupt = out / "snapshot-20261004T000000Z.json.gz"
+            corrupt.write_bytes(b"not a gzip snapshot")
+
+            removed = snapshot.prune_snapshots(out, keep=2)
+
+            remaining = sorted(path.name for path in out.glob("snapshot-*.json.gz"))
+        self.assertEqual(len(removed), 1)
+        self.assertEqual(
+            remaining,
+            [
+                "snapshot-20261002T000000Z.json.gz",
+                "snapshot-20261003T000000Z.json.gz",
+                "snapshot-20261004T000000Z.json.gz",
+            ],
+        )
+
+    def test_prune_refuses_to_delete_when_fewer_than_keep_verify(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            valid = snapshot.create_snapshot(sample_state(), out, network="testnet", now=NOW)
+            corrupt = out / "snapshot-20261017T000000Z.json.gz"
+            corrupt.write_bytes(b"not a gzip snapshot")
+
+            with self.assertRaisesRegex(SnapshotError, "verify"):
+                snapshot.prune_snapshots(out, keep=2)
+
+            self.assertTrue(valid.exists())
+            self.assertTrue(corrupt.exists())
 
 
 class CliTests(unittest.TestCase):

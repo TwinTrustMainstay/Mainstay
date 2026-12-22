@@ -190,6 +190,38 @@ fn membership_proof_fails_for_unregistered_engineer_or_wrong_asset() {
 }
 
 #[test]
+fn roster_rejects_duplicate_commitments() {
+    let (env, id, admin) = setup();
+    let client = ZkPrivacyClient::new(&env, &id);
+    let commitment = commit_value(&env, 11, &blinding_from_seed(&env, &seed(&env, 10), b"duplicate"));
+
+    client.register_roster_commitment(&admin, &commitment);
+    assert_eq!(
+        client.try_register_roster_commitment(&admin, &commitment),
+        Err(Ok(ContractError::InvalidProof))
+    );
+    assert_eq!(client.get_roster().len(), 1);
+}
+
+#[test]
+fn collateral_attestation_preserves_verified_metadata() {
+    let (env, id, _admin) = setup();
+    let client = ZkPrivacyClient::new(&env, &id);
+    let owner = Address::generate(&env);
+    env.ledger().with_mut(|li| li.timestamp = 1234);
+    let blinding = blinding_from_seed(&env, &seed(&env, 1), b"version-metadata");
+    let (commitment, proof) = prove_adequacy(&env, 77, 1500, &blinding, 1000, &seed(&env, 2)).unwrap();
+
+    submit_collateral(&env, &client, &owner, 77, &commitment, 1000, &proof).unwrap();
+    let attestation = client.get_collateral_attestation(&77).unwrap();
+    assert_eq!(attestation.owner, owner);
+    assert_eq!(attestation.commitment, commitment);
+    assert_eq!(attestation.threshold, 1000);
+    assert_eq!(attestation.verified_at, 1234);
+    assert_eq!(attestation.expires_at, 1234 + ATTESTATION_TTL_SECS);
+}
+
+#[test]
 fn maintenance_submission_requires_a_roster() {
     let (env, id, admin) = setup();
     let client = ZkPrivacyClient::new(&env, &id);
@@ -203,6 +235,30 @@ fn maintenance_submission_requires_a_roster() {
         client.try_submit_maintenance_proof(&submitter, &1, &record, &proof),
         Err(Ok(ContractError::EmptyRoster))
     );
+}
+
+#[test]
+fn maintenance_records_can_reach_the_storage_limit() {
+    let (env, id, admin) = setup();
+    let client = ZkPrivacyClient::new(&env, &id);
+    let engineer = blinding_from_seed(&env, &seed(&env, 10), b"eng-limit");
+    client.register_roster_commitment(&admin, &commit_value(&env, 11, &engineer));
+    let roster = client.get_roster();
+    let submitter = Address::generate(&env);
+    client.set_maintenance_submitter(&admin, &submitter, &true);
+
+    for i in 0..MAX_MAINTENANCE_RECORDS {
+        let mut domain = b"maintenance-limit-".to_vec();
+        domain.push(i as u8);
+        let rec_blind = blinding_from_seed(&env, &seed(&env, 4), &domain);
+        let record = commit_value(&env, 11, &rec_blind);
+        let proof = prove_membership(
+            &env, 9, &record, &roster, 0, &rec_blind, &engineer, &seed(&env, 5),
+        );
+        client.submit_maintenance_proof(&submitter, &9, &record, &proof);
+    }
+
+    assert_eq!(client.get_maintenance_records(&9).len(), MAX_MAINTENANCE_RECORDS);
 }
 
 #[test]
@@ -545,6 +601,7 @@ fn membership_verification_cpu_cost_fits_transaction_budget() {
     env.cost_estimate().budget().reset_unlimited();
     assert!(client.verify_membership(&1, &record, &proof));
     let cpu = env.cost_estimate().budget().cpu_instruction_cost();
+    println!("MAX_ROSTER={MAX_ROSTER} membership verification CPU instructions: {cpu}");
     assert!(
         cpu < 100_000_000,
         "membership verify uses {cpu} CPU instructions"

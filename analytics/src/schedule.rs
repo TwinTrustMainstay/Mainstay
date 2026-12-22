@@ -87,4 +87,20 @@ mod tests {
         assert_eq!(recommend_interval_days(&p, &base(), &[], 1.0, 1.0), None);
         assert_eq!(recommend_interval_days(&p, &base(), &[0.0, -5.0, f64::NAN], 1.0, 1.0), None);
     }
+
+    #[test]
+    fn recommended_interval_is_within_the_supplied_candidate_bounds() {
+        let samples = vec![
+            (AssetHistorySummary { days_since_last_service: 1.0, ..base() }, false),
+            (AssetHistorySummary { days_since_last_service: 500.0, ..base() }, true),
+        ];
+        let predictor = FailurePredictor::train(&samples, TrainConfig::default()).unwrap();
+        let lower_bound = 30.0;
+        let upper_bound = 90.0;
+        let candidates = [1.0, 30.0, 60.0, 90.0, 180.0, f64::NAN];
+
+        let recommendation =
+            recommend_interval_days(&predictor, &base(), &candidates, 100.0, 1_000_000.0).unwrap();
+        assert!((lower_bound..=upper_bound).contains(&recommendation));
+    }
 }

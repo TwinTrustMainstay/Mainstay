@@ -169,6 +169,24 @@ class RolloutTests(unittest.TestCase):
 
 
 class StatePersistenceTests(unittest.TestCase):
+    def test_concurrent_state_writes_use_distinct_temporary_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "canary-state.json"
+            first = new_state()
+            second = new_state()
+            observed = []
+
+            def replace(source, destination):
+                observed.append(Path(source))
+                Path(source).unlink()
+
+            with mock.patch.object(canary.os, "replace", side_effect=replace):
+                canary.save_state(first, path)
+                canary.save_state(second, path)
+
+        self.assertEqual(len(observed), 2)
+        self.assertEqual(len(set(observed)), 2)
+
     def test_state_round_trips_through_disk(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "deploy" / "canary-state.json"
@@ -248,6 +266,17 @@ class CliTests(unittest.TestCase):
 
 
 class MetricsParsingTests(unittest.TestCase):
+    def test_transient_metrics_fetch_failure_is_retried(self):
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = (
+            b'{"total": 100, "failures": 1, "p95_latency_ms": 120}'
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=[TimeoutError("temporary"), response]) as urlopen:
+            with mock.patch.object(canary.time, "sleep"):
+                metrics = canary.fetch_metrics("http://m")
+        self.assertEqual(metrics, Metrics(total=100, failures=1, p95_latency_ms=120))
+        self.assertEqual(urlopen.call_count, 2)
+
     def test_malformed_metrics_payload_is_rejected(self):
         response = mock.MagicMock()
         response.__enter__.return_value.read.return_value = b'{"total": 5}'

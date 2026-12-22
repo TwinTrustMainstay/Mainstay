@@ -82,4 +82,46 @@ mod tests {
         assert!(high > low, "expected {high} > {low}");
         assert!(high > 0.5 && low < 0.5);
     }
+
+    #[test]
+    fn held_out_failure_probabilities_are_calibrated_within_tolerance() {
+        // Keep the held-out set independent from the records used to fit the model.
+        let training: Vec<_> = (0..100)
+            .map(|i| {
+                let days = i as f64 * 4.0;
+                (summary(days, 0.0), days >= 200.0)
+            })
+            .collect();
+        let held_out: Vec<_> = (0..100)
+            .map(|i| {
+                let days = i as f64 * 4.0 + 2.0;
+                (summary(days, 0.0), days >= 200.0)
+            })
+            .collect();
+        let predictor = FailurePredictor::train(&training, TrainConfig::default()).unwrap();
+
+        let bins = 10;
+        let mut confidence = vec![0.0; bins];
+        let mut observed = vec![0.0; bins];
+        let mut counts = vec![0usize; bins];
+        for (history, failed) in &held_out {
+            let probability = predictor.failure_probability(history).unwrap();
+            let bin = ((probability * bins as f64) as usize).min(bins - 1);
+            confidence[bin] += probability;
+            observed[bin] += f64::from(*failed);
+            counts[bin] += 1;
+        }
+        let ece = counts
+            .iter()
+            .enumerate()
+            .filter(|(_, count)| **count > 0)
+            .map(|(bin, count)| {
+                let count = *count as f64;
+                count / held_out.len() as f64
+                    * (confidence[bin] / count - observed[bin] / count).abs()
+            })
+            .sum::<f64>();
+
+        assert!(ece <= 0.20, "held-out expected calibration error was {ece}");
+    }
 }
