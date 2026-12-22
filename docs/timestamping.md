@@ -1,6 +1,6 @@
 # Maintenance Record Timestamping (`contracts/timestamping`)
 
-> **Last updated:** 2026-12-17 · **Doc version:** 0.1.0
+> **Last updated:** 2026-12-22 · **Doc version:** 0.1.0
 
 On-chain timestamps only reflect when a transaction was submitted, and whoever
 controls the submitting account can choose that moment. The timestamping
@@ -19,6 +19,10 @@ and that proof stays valid across renewals and authority rotation.
   and does not check the clock.
 - Ed25519 is used because Soroban verifies it natively. RFC 3161 tokens use CMS/ASN.1
   with RSA or ECDSA, which is too expensive to verify on-chain.
+
+For the step-by-step key rotation procedure (call order, existing-record
+checks, and rollback), see the
+[TSA key rotation runbook](runbooks/tsa-key-rotation.md).
 
 ## Integrating an external TSA
 
