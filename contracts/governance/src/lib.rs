@@ -34,7 +34,7 @@
 //!   required reason. This covers a proposal that passed but is harmful (issue #2118).
 //!   A `GOV_CNCL` event records the cancellation.
 
-use shared::require_admin;
+use shared::{extend_instance_ttl, require_admin};
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, token,
     Address, Env, String, Symbol, Vec,
@@ -337,14 +337,6 @@ fn require_admin_auth(env: &Env, admin: &Address) {
     }
 }
 
-/// Extends instance storage (config, totals, treasury) on every state change, so an
-/// unrefreshed TTL cannot archive governance state (issue #2111).
-fn bump_instance(env: &Env) {
-    env.storage()
-        .instance()
-        .extend_ttl(shared::TTL_THRESHOLD, shared::TTL_TARGET);
-}
-
 fn load_config(env: &Env) -> GovernanceConfig {
     env.storage()
         .instance()
@@ -603,9 +595,7 @@ impl Governance {
         env.storage()
             .instance()
             .set(&DataKey::NextProposalId, &1u64);
-        env.storage()
-            .instance()
-            .extend_ttl(shared::TTL_THRESHOLD, shared::TTL_TARGET);
+        extend_instance_ttl(&env);
     }
 
     /// Admin-only: issue voting shares to a holder (bootstrapping or grants).
@@ -621,7 +611,7 @@ impl Governance {
     /// - [`ContractError::MintCapExceeded`] if the epoch's remaining mint allowance is below `amount`
     pub fn mint_shares(env: Env, admin: Address, holder: Address, amount: u64) {
         require_admin_auth(&env, &admin);
-        bump_instance(&env);
+        extend_instance_ttl(&env);
         if amount == 0 {
             panic_with_error!(&env, ContractError::InvalidAmount);
         }
@@ -660,7 +650,7 @@ impl Governance {
     /// - [`ContractError::InsufficientShares`] if the sender holds fewer than `amount`
     pub fn transfer_shares(env: Env, from: Address, to: Address, amount: u64) {
         from.require_auth();
-        bump_instance(&env);
+        extend_instance_ttl(&env);
         if amount == 0 {
             panic_with_error!(&env, ContractError::InvalidAmount);
         }
@@ -699,7 +689,7 @@ impl Governance {
     ///   [`MAX_ACTIVE_PROPOSALS_PER_ADDRESS`] unfinalized proposals
     pub fn create_proposal(env: Env, proposer: Address, title: String, kind: ProposalKind) -> u64 {
         proposer.require_auth();
-        bump_instance(&env);
+        extend_instance_ttl(&env);
         let config = load_config(&env);
         // Eligibility uses the balance at the start of this ledger, not the live
         // balance, so shares borrowed and returned in the same ledger do not count (#2113).
@@ -788,7 +778,7 @@ impl Governance {
     /// - [`ContractError::TooManyVotes`] if the proposal has reached its vote cap
     pub fn vote(env: Env, voter: Address, proposal_id: u64, support: bool) {
         voter.require_auth();
-        bump_instance(&env);
+        extend_instance_ttl(&env);
         let mut proposal = load_proposal(&env, proposal_id);
         let now = env.ledger().timestamp();
         if proposal.status != ProposalStatus::Active || now >= proposal.voting_ends_at {
@@ -863,7 +853,7 @@ impl Governance {
     /// - [`ContractError::AlreadyFinalized`] if the outcome is already recorded
     /// - [`ContractError::VotingStillOpen`] if the voting period has not ended
     pub fn finalize_proposal(env: Env, proposal_id: u64) -> ProposalStatus {
-        bump_instance(&env);
+        extend_instance_ttl(&env);
         let mut proposal = load_proposal(&env, proposal_id);
         if proposal.status != ProposalStatus::Active {
             panic_with_error!(&env, ContractError::AlreadyFinalized);
@@ -901,7 +891,7 @@ impl Governance {
     /// For a funding grant this debits the treasury counter, transfers the treasury
     /// token to the recipient, and emits a `GOV_FUND` event with `(recipient, amount)`.
     pub fn execute_proposal(env: Env, proposal_id: u64) {
-        bump_instance(&env);
+        extend_instance_ttl(&env);
         let mut proposal = load_proposal(&env, proposal_id);
         if proposal.status == ProposalStatus::Executed {
             panic_with_error!(&env, ContractError::AlreadyExecuted);
@@ -989,7 +979,7 @@ impl Governance {
     /// - [`ContractError::TokenNotConfigured`] if `set_token` has not been called
     pub fn fund_treasury(env: Env, admin: Address, amount: u64) {
         require_admin_auth(&env, &admin);
-        bump_instance(&env);
+        extend_instance_ttl(&env);
         if amount == 0 {
             panic_with_error!(&env, ContractError::InvalidAmount);
         }

@@ -49,10 +49,10 @@ use crate::types::{
     // Issue #1640 - Peer Comparison
     PeerGroup,
 };
+use shared::extend_instance_ttl;
 use shared::extend_persistent_ttl;
 use shared::validation::require_non_empty_vec;
-use shared::{TIMELOCK_DELAY_SECS, DEFAULT_DECAY_INTERVAL_SECS, DEFAULT_TTL_LEDGERS};
-use shared::{TTL_THRESHOLD, TTL_TARGET};
+use shared::{DEFAULT_DECAY_INTERVAL_SECS, TIMELOCK_DELAY_SECS, TTL_TARGET, TTL_THRESHOLD};
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::xdr::FromXdr;
 use soroban_sdk::{
@@ -970,9 +970,7 @@ impl Lifecycle {
     /// Store the deployer address at deploy time.
     pub fn __constructor(env: Env, deployer: Address) {
         env.storage().instance().set(&DEPLOYER_KEY, &deployer);
-        env.storage()
-            .instance()
-            .extend_ttl(DEFAULT_TTL_LEDGERS, DEFAULT_TTL_LEDGERS);
+        extend_instance_ttl(&env);
     }
 
     /// Propose a configuration change to the Lifecycle contract using the admin timelock.

@@ -1,7 +1,9 @@
 #![no_std]
 use shared::error::SharedContractError;
 use shared::validation::require_within_bounds;
-use shared::{extend_persistent_ttl, require_admin, DEFAULT_TTL_LEDGERS, TTL_THRESHOLD, TTL_TARGET};
+use shared::{
+    extend_instance_ttl, extend_persistent_ttl, require_admin, TTL_THRESHOLD, TTL_TARGET,
+};
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, Address,
     BytesN, Env, String, Symbol, Vec,
@@ -444,9 +446,7 @@ impl EngineerRegistry {
     /// Store the deployer address at deploy time.
     pub fn __constructor(env: Env, deployer: Address) {
         env.storage().instance().set(&DEPLOYER_KEY, &deployer);
-        env.storage()
-            .instance()
-            .extend_ttl(DEFAULT_TTL_LEDGERS, DEFAULT_TTL_LEDGERS);
+        extend_instance_ttl(&env);
     }
 
     /// Propose the revocation of an engineer's credential.
@@ -994,9 +994,7 @@ impl EngineerRegistry {
             panic_with_error!(&env, ContractError::AdminAlreadyInitialized);
         }
         env.storage().instance().set(&admin_key(), &admin);
-        env.storage()
-            .instance()
-            .extend_ttl(TTL_THRESHOLD, TTL_TARGET);
+        extend_instance_ttl(&env);
         env.events().publish(
             (symbol_short!("ADM_AUD"), symbol_short!("INIT_ADM")),
             (admin, env.ledger().timestamp()),
@@ -1038,7 +1036,7 @@ impl EngineerRegistry {
         env.storage()
             .instance()
             .set(&pending_admin_key(), &new_admin);
-        env.storage().instance().extend_ttl(DEFAULT_TTL_LEDGERS, DEFAULT_TTL_LEDGERS);
+        extend_instance_ttl(&env);
         env.events()
             .publish((EVENT_PROP_ADMIN,), (admin.clone(), new_admin.clone()));
         env.events().publish(
@@ -1062,7 +1060,7 @@ impl EngineerRegistry {
         pending_admin.require_auth();
         env.storage().instance().set(&admin_key(), &pending_admin);
         env.storage().instance().remove(&pending_admin_key());
-        env.storage().instance().extend_ttl(DEFAULT_TTL_LEDGERS, DEFAULT_TTL_LEDGERS);
+        extend_instance_ttl(&env);
         env.events().publish(
             (symbol_short!("ADM_AUD"), symbol_short!("ADMIN_SET")),
             (pending_admin.clone(), env.ledger().timestamp()),
@@ -1090,7 +1088,7 @@ impl EngineerRegistry {
             panic_with_error!(&env, ContractError::ProposalNotFound);
         }
         env.storage().instance().remove(&pending_admin_key());
-        env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_TARGET);
+        extend_instance_ttl(&env);
         env.events().publish(
             (symbol_short!("ADM_AUD"), symbol_short!("ADM_CNCL")),
             (admin.clone(), env.ledger().timestamp()),
@@ -1263,9 +1261,7 @@ impl EngineerRegistry {
         if !list.contains(issuer.clone()) {
             list.push_back(issuer.clone());
             env.storage().instance().set(&issuer_list_key(), &list);
-            env.storage()
-                .instance()
-                .extend_ttl(TTL_THRESHOLD, TTL_TARGET);
+            extend_instance_ttl(&env);
             env.events()
                 .publish((symbol_short!("ISS_ADD"), admin.clone()), (issuer.clone(),));
             env.events().publish(
@@ -1273,9 +1269,7 @@ impl EngineerRegistry {
                 (admin, env.ledger().timestamp(), issuer),
             );
         } else {
-            env.storage()
-                .instance()
-                .extend_ttl(TTL_THRESHOLD, TTL_TARGET);
+            extend_instance_ttl(&env);
         }
     }
 
@@ -1319,9 +1313,7 @@ impl EngineerRegistry {
             }
         }
         env.storage().instance().set(&issuer_list_key(), &new_list);
-        env.storage()
-            .instance()
-            .extend_ttl(TTL_THRESHOLD, TTL_TARGET);
+        extend_instance_ttl(&env);
 
         // Revoke all active engineers registered by this issuer
         let engineers: Vec<Address> = env
@@ -1613,7 +1605,7 @@ impl EngineerRegistry {
             panic_with_error!(&env, ContractError::UnauthorizedAdmin);
         }
 
-        env.storage().instance().extend_ttl(DEFAULT_TTL_LEDGERS, DEFAULT_TTL_LEDGERS);
+        extend_instance_ttl(&env);
 
         let tl_key = upgrade_timelock_key();
         env.storage().persistent().set(
@@ -1674,7 +1666,7 @@ impl EngineerRegistry {
             .persistent()
             .remove(&symbol_short!("PEND_UPG"));
 
-        env.storage().instance().extend_ttl(DEFAULT_TTL_LEDGERS, DEFAULT_TTL_LEDGERS);
+        extend_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("UPGRADE"), admin.clone()),
