@@ -465,8 +465,13 @@ fn roster_is_admin_only_and_bounded() {
         Err(Ok(ContractError::UnauthorizedAdmin))
     );
 
-    for _ in 0..MAX_ROSTER {
-        client.register_roster_commitment(&admin, &c);
+    for i in 0..MAX_ROSTER {
+        let unique = commit_value(
+            &env,
+            i as u64 + 1,
+            &blinding_from_seed(&env, &seed(&env, i as u8 + 2), b"bounded-roster"),
+        );
+        client.register_roster_commitment(&admin, &unique);
     }
     assert_eq!(
         client.try_register_roster_commitment(&admin, &c),
