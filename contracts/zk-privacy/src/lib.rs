@@ -381,6 +381,9 @@ impl ZkPrivacy {
         if roster.len() >= MAX_ROSTER {
             return Err(ContractError::RosterFull);
         }
+        if roster.iter().any(|existing| existing == commitment) {
+            return Err(ContractError::InvalidProof);
+        }
         let mut neg = load_roster(&env, DataKey::NegRoster);
         let bls = env.crypto().bls12_381();
         let neg_pt = bls.g1_mul(&point_from_bytes(&commitment), &neg_one(&env));
