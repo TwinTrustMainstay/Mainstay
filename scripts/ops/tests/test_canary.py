@@ -266,6 +266,17 @@ class CliTests(unittest.TestCase):
 
 
 class MetricsParsingTests(unittest.TestCase):
+    def test_transient_metrics_fetch_failure_is_retried(self):
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = (
+            b'{"total": 100, "failures": 1, "p95_latency_ms": 120}'
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=[TimeoutError("temporary"), response]) as urlopen:
+            with mock.patch.object(canary.time, "sleep"):
+                metrics = canary.fetch_metrics("http://m")
+        self.assertEqual(metrics, Metrics(total=100, failures=1, p95_latency_ms=120))
+        self.assertEqual(urlopen.call_count, 2)
+
     def test_malformed_metrics_payload_is_rejected(self):
         response = mock.MagicMock()
         response.__enter__.return_value.read.return_value = b'{"total": 5}'
