@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::logistic::LogisticModel;
+use crate::logistic::{LogisticModel, TrainingManifest};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServingError {
@@ -22,6 +22,7 @@ pub struct ModelInfo {
     pub name: String,
     pub version: u32,
     pub feature_count: usize,
+    pub training_manifest: TrainingManifest,
 }
 
 #[derive(Debug, Default)]
@@ -74,6 +75,7 @@ impl ModelRegistry {
                     name: name.clone(),
                     version: *v,
                     feature_count: m.feature_count(),
+                    training_manifest: m.training_manifest.clone(),
                 })
             })
             .collect()
@@ -100,6 +102,10 @@ mod tests {
         assert!(reg.predict("failure", None, &[15.0]).unwrap() > 0.5);
         assert!(reg.predict("failure", Some(1), &[15.0]).is_ok());
         assert_eq!(reg.list().len(), 2);
+        let listed = reg.list();
+        assert_eq!(listed[0].training_manifest.row_count, 20);
+        assert_eq!(listed[0].training_manifest.config, TrainConfig::default());
+        assert!(!listed[0].training_manifest.input_hash.is_empty());
     }
 
     #[test]
