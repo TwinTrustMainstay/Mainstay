@@ -113,6 +113,21 @@ class SchemaTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, "config file not found"):
             config.load_environments(Path("/nonexistent/environments.toml"))
 
+    def test_external_config_path_is_rejected_by_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            external = write_config(tmp, env_toml("staging"))
+            with self.assertRaisesRegex(ConfigError, "outside.*repository|repository.*outside"):
+                config.load_environments(external)
+
+    def test_config_load_logs_resolved_path_and_digest(self):
+        with tempfile.TemporaryDirectory(dir=config.REPO_ROOT) as tmp:
+            path = write_config(tmp, env_toml("staging"))
+            with self.assertLogs("scripts.ops.config", level="INFO") as captured:
+                config.load_environments(path)
+        output = " ".join(captured.output)
+        self.assertIn(str(path.resolve()), output)
+        self.assertRegex(output, r"[0-9a-f]{64}")
+
 
 class ValidationRuleTests(unittest.TestCase):
     def _env(self, name: str, rpc: str = "https://rpc.example.org", **overrides) -> config.Environment:
@@ -191,6 +206,14 @@ class DiffAndDigestTests(unittest.TestCase):
 
     def test_identical_environments_have_no_diff(self):
         self.assertEqual(config.diff_environments(self.envs["testnet"], self.envs["testnet"]), {})
+
+    def test_new_unlisted_environment_field_is_included_in_diff(self):
+        source = config.Environment(**{**self.envs["staging"].__dict__, "future_setting": "source"})
+        target = config.Environment(**{**self.envs["mainnet"].__dict__, "future_setting": "target"})
+
+        changes = config.diff_environments(source, target)
+
+        self.assertEqual(changes["future_setting"], ("source", "target"))
 
     def test_digest_is_stable_and_changes_with_config(self):
         env = self.envs["testnet"]
