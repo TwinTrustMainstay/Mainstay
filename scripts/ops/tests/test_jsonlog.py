@@ -184,6 +184,20 @@ class RetentionTests(unittest.TestCase):
         with self.assertRaises(LogError):
             jsonlog.apply_retention(self.dir, retention_days=0, now=self.now)
 
+    def test_retention_uses_record_timestamp_when_file_mtime_disagrees(self):
+        old = self.dir / "old-record.jsonl"
+        old.write_text(record_line("INFO", "svc", "evt", self.now - dt.timedelta(days=40)) + "\n")
+        recent = self.dir / "recent-record.jsonl"
+        recent.write_text(record_line("INFO", "svc", "evt", self.now - dt.timedelta(days=3)) + "\n")
+        current_mtime = self.now.timestamp()
+        os.utime(old, (current_mtime, current_mtime))
+        stale_mtime = current_mtime - 90 * 86400
+        os.utime(recent, (stale_mtime, stale_mtime))
+
+        removed = jsonlog.apply_retention(self.dir, retention_days=30, now=self.now, dry_run=True)
+
+        self.assertEqual(removed, [old])
+
 
 class EmitterIntegrationTests(unittest.TestCase):
     def test_log_event_is_a_noop_without_log_file(self):
