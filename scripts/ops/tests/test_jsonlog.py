@@ -64,6 +64,12 @@ class FormatTests(unittest.TestCase):
         self.assertNotIn(SEED, line)
         self.assertIn(jsonlog.REDACTED, line)
 
+    def test_bearer_token_in_message_is_redacted(self):
+        token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature"
+        line = jsonlog.format_record("INFO", "svc", "evt", message=f"request failed: Bearer {token}", now=T0)
+        self.assertNotIn(token, line)
+        self.assertIn(jsonlog.REDACTED, line)
+
 
 class ParseTests(unittest.TestCase):
     def test_valid_record_parses(self):
