@@ -101,4 +101,21 @@ mod tests {
         assert_eq!(ranked[0].0, 2);
         assert_eq!(ranked[1].0, 9);
     }
+
+    #[test]
+    fn non_finite_scores_do_not_make_ranking_depend_on_input_order() {
+        let mut outcomes = Vec::new();
+        for i in 0..10 {
+            outcomes.push((f(0.9, 0.0, 20.0 + i as f64), true));
+            outcomes.push((f(0.2, 0.5, 2.0 + i as f64), false));
+        }
+        let ranker = EngineerRanker::train(&outcomes, TrainConfig::default()).unwrap();
+        let valid = f(0.9, 0.0, 25.0);
+        let invalid = EngineerFeatures { completion_rate: f64::NAN, ..valid };
+        let first = ranker.rank(&[(7, valid), (4, invalid), (2, f(0.2, 0.5, 4.0))]);
+        let second = ranker.rank(&[(2, f(0.2, 0.5, 4.0)), (7, valid), (4, invalid)]);
+
+        assert_eq!(first, second);
+        assert_eq!(first.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![7, 2]);
+    }
 }
