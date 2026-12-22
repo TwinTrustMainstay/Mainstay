@@ -1,5 +1,6 @@
 use crate::prover::{
-    blinding_from_seed, commit_value, prove_adequacy, prove_membership, prove_opening, ProverError,
+    blinding_for_statement, blinding_from_seed, commit_value, prove_adequacy, prove_membership,
+    prove_opening, ProverError,
 };
 use crate::{
     BitProof, ContractError, MembershipProof, RangeProof, ZkPrivacy, ZkPrivacyClient,
@@ -71,6 +72,19 @@ fn opening_proof_verifies_and_binds_to_commitment() {
     // The same proof does not verify for a different value under the same blinding.
     let other = commit_value(&env, 778, &r);
     assert!(!client.verify_opening(&other, &proof));
+}
+
+#[test]
+fn blinding_derivation_is_scoped_to_proof_statement() {
+    let (env, _id, _admin) = setup();
+    let seed = seed(&env, 33);
+    let first = blinding_for_statement(&env, &seed, b"membership", 7, b"roster-a", b"record");
+    let other_asset = blinding_for_statement(&env, &seed, b"membership", 8, b"roster-a", b"record");
+    let other_roster = blinding_for_statement(&env, &seed, b"membership", 7, b"roster-b", b"record");
+    let other_type = blinding_for_statement(&env, &seed, b"adequacy", 7, b"roster-a", b"record");
+    assert_ne!(first.to_bytes(), other_asset.to_bytes());
+    assert_ne!(first.to_bytes(), other_roster.to_bytes());
+    assert_ne!(first.to_bytes(), other_type.to_bytes());
 }
 
 #[test]
