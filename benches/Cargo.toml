@@ -34,6 +34,11 @@ name = "insurance_bench"
 harness = false
 path = "insurance_bench.rs"
 
+[[bench]]
+name = "timestamping_governance_bench"
+harness = false
+path = "timestamping_governance_bench.rs"
+
 [dependencies]
 soroban-sdk = { version = "22.0.0", features = ["testutils"] }
 asset-registry = { path = "../contracts/asset-registry" }
@@ -42,6 +47,8 @@ lifecycle = { path = "../contracts/lifecycle" }
 bridge = { path = "../contracts/bridge" }
 marketplace = { path = "../contracts/marketplace" }
 insurance-pool = { path = "../contracts/insurance-pool" }
+timestamping = { path = "../contracts/timestamping" }
+governance = { path = "../contracts/governance" }
 
 [dev-dependencies]
 criterion = "0.5"

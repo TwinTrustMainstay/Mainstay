@@ -131,6 +131,77 @@ Mainstay is a decentralized physical infrastructure network (DePIN) built on Ste
 
 ---
 
+## Timestamping Contract Threats
+
+### Timestamping Contract
+
+| Threat | Category | Description | Risk | Mitigation |
+|--------|----------|-------------|------|------------|
+| T-TS-01 | **T**ampering | Attacker forges a creation timestamp for a maintenance record | High | Every timestamp requires a valid Ed25519 signature from a registered authority; the contract verifies the signature on-chain |
+| T-TS-02 | **T**ampering | Submitter back-dates a timestamp beyond the authority's validity window | Medium | `check_authority_window` rejects attestations whose time is outside `[added_at, valid_until]` |
+| T-TS-03 | **T**ampering | Submitter supplies a timestamp ahead of the ledger clock | Medium | `FutureTimestamp` is returned when `timestamp > ledger_time + MAX_CLOCK_SKEW_SECS` (300 s) |
+| T-TS-04 | **E**levation of Privilege | **Authority key compromise** — attacker obtains an active TSA private key and creates back-dated timestamps for records that do not exist | **Critical** | See T-TS-04 expanded scenario below |
+| T-TS-05 | **R**epudiation | Authority denies having signed a record | Low | The creation signature is stored immutably in the `TimestampedRecord`; any observer can verify it |
+| T-TS-06 | **D**enial of Service | Admin revokes all authorities, making `submit_timestamp` permanently unusable | Medium | Revocation is admin-only; a multisig admin quorum prevents unilateral revocation |
+| T-TS-07 | **D**enial of Service | TTL expiry silently removes timestamped records | Critical | Every write extends TTL; records are kept until `expires_at + grace_period`; see ttl-strategy.md |
+| T-TS-08 | **T**ampering | Admin reinstates a revoked key after the revocation window, allowing previously invalid signatures to become valid | Medium | `RevokedWindow` entries are recorded on reinstatement; `in_revoked_window` rejects any timestamp whose time falls in a closed revocation window even after the key is back in service |
+
+#### T-TS-04 expanded: Authority key compromise and back-dated timestamps
+
+**Scenario**
+
+An attacker compromises a TSA Ed25519 private key (for example by phishing the
+key-custodian, exploiting a signing proxy, or obtaining leaked key material).
+The attacker:
+
+1. Selects a maintenance record for an asset whose collateral score they want to
+   inflate.
+2. Constructs an attestation message with a `timestamp` in the past — e.g., two
+   years before the current ledger time — that falls within the authority's
+   historical validity window (`added_at` ≤ `timestamp` ≤ `valid_until`).
+3. Signs the message with the stolen key and submits it via `submit_timestamp`.
+4. The contract accepts the record (the creation timestamp is in the past, the
+   authority is still live, and the clock-skew check only rejects future-dated
+   values, not past-dated ones).
+5. The forged record inflates the asset's maintenance history, boosting its
+   collateral score and making it eligible for a larger loan.
+
+If the authority is later discovered to be compromised and the admin calls
+`revoke_authority`, the `revoked_at` timestamp can be back-dated to the
+earliest moment the key was believed to have been compromised. Any timestamp
+whose `created_at` is **at or after** that back-dated `revoked_at` is
+retrospectively invalidated by `is_valid_timestamp`.
+
+**Records affected**
+
+All `TimestampedRecord` entries where:
+- `record.authority == compromised_key`, **and**
+- `record.created_at >= auth.revoked_at` (the back-dated compromise time).
+
+Records created before `revoked_at` are unaffected because the authority was
+considered trustworthy for that period.
+
+**Mitigations**
+
+| Mitigation | Detail |
+|------------|--------|
+| **Back-dated revocation** | `revoke_authority` accepts any `revoked_at ≤ ledger_time`. The admin should set `revoked_at` to the earliest time the key could have been compromised, invalidating all records issued in the compromise window. |
+| **Post-revocation validity check** | `is_valid_timestamp` returns `false` for records whose `created_at ≥ auth.revoked_at`, so DeFi consumers reading scores do not rely on forged records once the admin acts. |
+| **Revocation window persistence** | If the key is later reinstated, `RevokedWindow{from: revoked_at, until: reinstatement_time}` is stored permanently. `in_revoked_window` rejects records in that window forever, so reinstating the key does not resurrect forged records. |
+| **Revocation delay** | There is no enforced delay before revocation takes effect; the admin can revoke immediately. Operators should monitor for unexpected `submit_timestamp` calls (event `TS_NEW`) and revoke as soon as a compromise is suspected. |
+| **Authority term cap** | `MAX_AUTHORITY_TERM_SECS` limits how far into the future an authority can be valid. A shorter term reduces the window of exposure: a compromised key can only forge timestamps within its validity window, not for all time. |
+| **Multi-authority rotation** | Using multiple independent TSA keys reduces the blast radius of a single compromise. Operators should rotate authority keys on a schedule shorter than their validity window. |
+
+**Residual risk**
+
+Records forged before the admin discovers and revokes the key remain valid until
+revocation. The back-dating mechanism covers known compromise times, but if the
+attacker kept their activity hidden, the admin may set `revoked_at` too late,
+leaving some forged records valid. Operators should cross-reference on-chain
+`TS_NEW` events against their off-chain TSA signing logs to detect anomalies.
+
+---
+
 ## Cross-Contract Attack Vectors
 
 ### CC-01: State Drift Between Contracts
@@ -262,10 +333,10 @@ Testnet configuration accidentally carried to mainnet (wrong admin, wrong thresh
 
 | Risk Level | Count | Examples |
 |-----------|-------|---------|
-| **Critical** | 10 | TTL expiry (all contracts), pause flag expiry, front-run initialization (DI-03 / T-LC-15), registry binding immutability |
-| **High** | 10 | Cross-contract state drift, unauthorized engineer maintenance, compromised issuer, loan spoofing, same-registry misconfiguration (T-LC-14) |
-| **Medium** | 11 | Score inflation via collusion, decay avoidance, configuration manipulation, dedup bypass |
-| **Low** | 11 | Metadata modification, history pruning, backdated credentials, griefing attacks |
+| **Critical** | 11 | TTL expiry (all contracts), pause flag expiry, front-run initialization (DI-03 / T-LC-15), registry binding immutability, TSA key compromise (T-TS-04) |
+| **High** | 11 | Cross-contract state drift, unauthorized engineer maintenance, compromised issuer, loan spoofing, same-registry misconfiguration (T-LC-14), forged timestamp signature (T-TS-01) |
+| **Medium** | 13 | Score inflation via collusion, decay avoidance, configuration manipulation, dedup bypass, back-dated timestamp (T-TS-02 / T-TS-03), authority-only revocation (T-TS-06), revocation window bypass (T-TS-08) |
+| **Low** | 12 | Metadata modification, history pruning, backdated credentials, griefing attacks, repudiation of authority signature (T-TS-05) |
 | **Informational** | 2 | Public data visibility (by design) |
 
 ---
@@ -294,4 +365,5 @@ Based on this threat model, auditors should prioritize:
 - [Collateral Scoring Model](collateral-scoring.md)
 - [Engineer Credentialing](credentialing.md)
 - [Asset Lifecycle](asset-lifecycle.md)
+- [Timestamping](timestamping.md)
 - [Security Policy](../SECURITY.md)

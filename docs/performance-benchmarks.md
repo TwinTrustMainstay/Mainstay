@@ -23,6 +23,7 @@ cargo bench --manifest-path benches/Cargo.toml --bench search_bench
 cargo bench --manifest-path benches/Cargo.toml --bench bridge_bench
 cargo bench --manifest-path benches/Cargo.toml --bench marketplace_bench
 cargo bench --manifest-path benches/Cargo.toml --bench insurance_bench
+cargo bench --manifest-path benches/Cargo.toml --bench timestamping_governance_bench
 ```
 
 ## Baseline Results
@@ -83,6 +84,30 @@ Benchmark: `marketplace_bench`.
 | Approved claim with full payout | *pending* | Includes reservation release, policy/statistics updates, claim persistence, and token transfer; fixture setup is excluded from the timed iteration |
 
 Benchmark: `insurance_bench`.
+
+### 7. Timestamping — `submit_timestamp` and `renew_timestamp` (issue #2209)
+
+| Scenario | Median Time | Notes |
+|---|---|---|
+| `submit_timestamp` — single record creation | *pending* | One Ed25519 verification + one persistent write + TTL extension; overhead is dominated by the host-side signature check |
+| `renew_timestamp` — final renewal slot (`MAX_RENEWALS_PER_RECORD - 1` = 99 prior renewals) | *pending* | Reads the full renewal vector before appending; vector is at its largest, so this is the worst-case path |
+
+Benchmark: `timestamping_governance_bench`.
+
+### 8. Governance — `vote` and `finalize_proposal` (issue #2209)
+
+`vote` scans the existing `Votes(proposal_id)` vector to enforce the one-vote-per-holder rule. At `MAX_VOTES_PER_PROPOSAL` = 500 entries this is the dominant cost.
+
+| Scenario | Median Time | Notes |
+|---|---|---|
+| `vote` — cast the final (500th) vote | *pending* | Duplicate-vote scan over 499 existing entries; worst case for the O(n) `Votes` lookup |
+| `finalize_proposal` — 500 votes already cast | *pending* | Reads proposal, computes outcome, writes final status; no per-vote scan; cost is roughly constant |
+
+Benchmark: `timestamping_governance_bench`.
+
+```bash
+cargo bench --manifest-path benches/Cargo.toml --bench timestamping_governance_bench
+```
 
 ## Measurement Environment
 

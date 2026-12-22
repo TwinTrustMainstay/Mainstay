@@ -8,3 +8,9 @@ publish = false
 [lib]
 
 [dependencies]
+
+[dev-dependencies]
+soroban-sdk = { version = "22.0.0", features = ["testutils"] }
+asset-registry = { path = "../contracts/asset-registry" }
+lifecycle = { path = "../contracts/lifecycle" }
+engineer-registry = { path = "../contracts/engineer-registry" }
