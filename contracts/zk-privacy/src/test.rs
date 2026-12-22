@@ -498,6 +498,21 @@ fn prover_rejects_malformed_roster_and_verifier_rejects_short_proof() {
 }
 
 #[test]
+fn duplicate_roster_commitment_is_rejected_without_changing_roster() {
+    let (env, id, admin) = setup();
+    let client = ZkPrivacyClient::new(&env, &id);
+    let commitment = commit_value(&env, 42, &blinding_from_seed(&env, &seed(&env, 42), b"roster"));
+    assert_eq!(client.register_roster_commitment(&admin, &commitment), 0);
+    assert_eq!(
+        client.try_register_roster_commitment(&admin, &commitment),
+        Err(Ok(ContractError::DuplicateRosterCommitment))
+    );
+    let roster = client.get_roster();
+    assert_eq!(roster.len(), 1);
+    assert_eq!(roster.get(0), Some(commitment));
+}
+
+#[test]
 fn membership_verification_cpu_cost_fits_transaction_budget() {
     let (env, id, admin) = setup();
     let client = ZkPrivacyClient::new(&env, &id);
