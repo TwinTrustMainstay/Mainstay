@@ -237,7 +237,7 @@ pub fn prove_adequacy(
     let c = bases.commit(env, &scalar_from_u64(env, value), blinding);
     let neg_g = bls.g1_mul(&bases.g, &neg_one(env));
 
-    let mut stmt = Transcript::new(env, b"range-stmt");
+    let mut stmt = Transcript::new(env, b"adequacy-range-stmt");
     stmt.absorb_u64(asset_id)
         .absorb_point(&c)
         .absorb_u64(threshold);
