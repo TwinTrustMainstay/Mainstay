@@ -3,6 +3,8 @@
 import datetime as dt
 import gzip
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -269,6 +271,37 @@ class RetentionTests(unittest.TestCase):
             removed = snapshot.prune_snapshots(out, keep=2)
             remaining = sorted(p.name for p in out.glob("snapshot-*.json.gz"))
         self.assertEqual(len(removed), 3)
+
+
+class SharedLockTests(unittest.TestCase):
+    def test_second_snapshot_run_fails_fast_while_shared_lock_is_held(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backup = write_backup(root / "backup")
+            output = root / "snapshots"
+            lock_path = root / ".mainstay-ops.lock"
+
+            with snapshot.shared_ops_lock(lock_path):
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "scripts.ops.snapshot",
+                        "create",
+                        "--backup-dir",
+                        str(backup),
+                        "--out-dir",
+                        str(output),
+                        "--network",
+                        "testnet",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("lock", result.stderr.lower())
         self.assertEqual(remaining, ["snapshot-20261004T000000Z.json.gz", "snapshot-20261005T000000Z.json.gz"])
 
     def test_prune_rejects_keep_below_one(self):
