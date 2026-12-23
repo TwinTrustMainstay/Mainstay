@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+- Removed the shared crate's unused `validation::require_env` helper, which performed no validation. External callers should remove calls to it and enforce any required environment-specific conditions explicitly (#2217).
+
 ### Rust SDK resilience (#2164, #2165, #2166, #2167)
 - `ServiceMesh` buffers at most `DEFAULT_SPAN_CAPACITY` spans between `take_spans` calls. Spans beyond that are dropped and counted. `ServiceMesh::status()` reports the buffer fill, the capacity, and the cumulative dropped count. `ServiceMesh::with_span_capacity` sets the capacity (#2164).
 - `ServiceMesh::register` returns a typed `ResilienceError` (`DuplicateService`, `InvalidConfig { reason }`, `UnknownService`) instead of `&'static str`. `ServiceMesh::service_config` looks up a registered service's settings (#2165).
