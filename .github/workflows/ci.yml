@@ -213,6 +213,9 @@ jobs:
       - name: Validate symbol_short! usages are within 9-character limit
         run: bash scripts/check_symbol_short.sh
 
+      - name: Validate event topic symbol naming convention
+        run: bash scripts/check_event_topic_naming.sh
+
       - name: Validate all ContractError discriminants are unique per contract
         run: bash scripts/check_error_discriminants.sh
 

@@ -26,7 +26,22 @@ This reference guide provides a comprehensive overview of all smart contract eve
 
 ## Soroban Event Architecture
 
-Mainstay contracts emit events using Soroban's `env.events().publish(topics, data)` system. 
+Mainstay contracts emit events using Soroban's `env.events().publish(topics, data)` system.
+
+## Event Topic Naming Rule
+
+**All event topics MUST use UPPER_SNAKE_CASE notation** with `symbol_short!`. This convention enables indexers to subscribe uniformly across all Mainstay contracts without needing contract-specific knowledge.
+
+- **Format**: `symbol_short!("UPPER_SNAKE_CASE")`, e.g., `symbol_short!("TS_NEW")`, `symbol_short!("INC_OPEN")`, `symbol_short!("NFT_XFER")`, `symbol_short!("BOND_WDRW")`
+- **Rationale**: UPPER_SNAKE_CASE provides a predictable, parseable format that indexers can filter on using Soroban RPC topic filters. The symbol string is the first (and often only) topic, making it easy to match events across contracts.
+- **Examples of compliant topics**: `TS_NEW`, `INC_OPEN`, `NFT_XFER`, `BOND_WDRW`, `GOV_MINT`, `REG`, `DEPR`, `XFER`
+- **Examples of non-compliant topics**: `bond_post`, `inc_open`, `nft_xfer`, `bond_wdrw` (lowercase variants)
+
+> **Migration path**: New events should adopt UPPER_SNAKE_CASE. Existing lowercase topics are documented in their respective contract sections but indexers should treat the UPPER_SNAKE_CASE version as the canonical filter key when subscribing across contracts.
+
+---
+
+## AssetRegistry Contract Events
 
 An event consists of two key components:
 - **Topics (`Vec<Val>`)**: Indexed header attributes used by Soroban RPC nodes for quick filtering. Topics contain fixed symbols and key entity identifiers (such as `asset_id`, `engineer` Address, or `borrower` Address).
