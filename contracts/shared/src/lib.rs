@@ -65,10 +65,17 @@ pub fn extend_persistent_ttl<K: IntoVal<Env, Val>>(env: &Env, key: K) {
 
 /// Shared admin authorization helper.
 ///
-/// Calls `admin.require_auth()` and checks that `admin` matches `stored_admin`.
-/// Returns `Err(SharedContractError::UnauthorizedAdmin)` on mismatch so each
-/// contract can convert to its own `ContractError::UnauthorizedAdmin` variant
-/// (preserving per-contract error discriminants).
+/// This is an authorization check, not just an address comparison: it calls
+/// `admin.require_auth()` **before** comparing `admin` with `stored_admin`, so
+/// it only returns `Ok` when the stored admin actually signed the invocation.
+/// Callers do not need (and must not rely on) a separate `require_auth` call.
+///
+/// - If `admin` did not authorize the call, the host traps with an auth error
+///   and the invocation is rejected.
+/// - If `admin` authorized the call but is not the stored admin, it returns
+///   `Err(SharedContractError::UnauthorizedAdmin)` so each contract can convert
+///   to its own `ContractError::UnauthorizedAdmin` variant (preserving
+///   per-contract error discriminants).
 ///
 /// # Example
 /// ```ignore
@@ -77,7 +84,10 @@ pub fn extend_persistent_ttl<K: IntoVal<Env, Val>>(env: &Env, key: K) {
 ///     panic_with_error!(&env, ContractError::UnauthorizedAdmin);
 /// }
 /// ```
-pub fn require_admin(admin: &Address, stored_admin: &Address) -> Result<(), error::SharedContractError> {
+pub fn require_admin(
+    admin: &Address,
+    stored_admin: &Address,
+) -> Result<(), error::SharedContractError> {
     admin.require_auth();
     if *admin != *stored_admin {
         return Err(error::SharedContractError::UnauthorizedAdmin);
@@ -89,6 +99,7 @@ pub fn require_admin(admin: &Address, stored_admin: &Address) -> Result<(), erro
 mod tests {
     use super::*;
     use soroban_sdk::testutils::storage::{Instance, Persistent};
+    use soroban_sdk::testutils::{Address as _, MockAuth, MockAuthInvoke};
     use soroban_sdk::{contract, symbol_short};
 
     #[contract]
@@ -119,5 +130,101 @@ mod tests {
             assert!(ttl >= TTL_THRESHOLD, "persistent TTL must be extended");
             assert_eq!(ttl, TTL_TARGET);
         });
+    }
+
+    // --- require_admin -------------------------------------------------------
+
+    #[contract]
+    struct AdminGuarded;
+
+    #[soroban_sdk::contractimpl]
+    impl AdminGuarded {
+        pub fn set_admin(env: Env, admin: Address) {
+            env.storage()
+                .instance()
+                .set(&symbol_short!("admin"), &admin);
+        }
+
+        pub fn admin_only(env: Env, admin: Address) -> Result<(), error::SharedContractError> {
+            let stored: Address = env
+                .storage()
+                .instance()
+                .get(&symbol_short!("admin"))
+                .unwrap();
+            require_admin(&admin, &stored)
+        }
+    }
+
+    fn setup_guarded(env: &Env) -> (AdminGuardedClient<'_>, Address) {
+        let contract_id = env.register(AdminGuarded, ());
+        let client = AdminGuardedClient::new(env, &contract_id);
+        let admin = Address::generate(env);
+        client.set_admin(&admin);
+        (client, admin)
+    }
+
+    #[test]
+    fn require_admin_accepts_the_stored_admin_and_records_its_auth() {
+        let env = Env::default();
+        let (client, admin) = setup_guarded(&env);
+        env.mock_all_auths();
+
+        client.admin_only(&admin);
+
+        let auths = env.auths();
+        assert_eq!(auths.len(), 1, "exactly one authorization must be required");
+        assert_eq!(auths[0].0, admin, "the stored admin must be the signer");
+    }
+
+    #[test]
+    fn require_admin_rejects_the_stored_admin_when_it_did_not_sign() {
+        // No auth is mocked: passing the correct admin address is not enough.
+        let env = Env::default();
+        let (client, admin) = setup_guarded(&env);
+
+        let result = client.try_admin_only(&admin);
+        assert!(
+            result.is_err(),
+            "an unsigned call with the admin address must be rejected"
+        );
+    }
+
+    #[test]
+    fn require_admin_rejects_an_unauthorized_caller_that_signed() {
+        let env = Env::default();
+        let (client, _admin) = setup_guarded(&env);
+        let attacker = Address::generate(&env);
+        env.mock_all_auths();
+
+        let result = client.try_admin_only(&attacker);
+        assert_eq!(
+            result,
+            Err(Ok(error::SharedContractError::UnauthorizedAdmin)),
+            "a signed call from a non-admin must return UnauthorizedAdmin"
+        );
+    }
+
+    #[test]
+    fn require_admin_rejects_a_caller_impersonating_the_admin() {
+        // The attacker signs for itself but passes the admin's address.
+        let env = Env::default();
+        let (client, admin) = setup_guarded(&env);
+        let attacker = Address::generate(&env);
+
+        let result = client
+            .mock_auths(&[MockAuth {
+                address: &attacker,
+                invoke: &MockAuthInvoke {
+                    contract: &client.address,
+                    fn_name: "admin_only",
+                    args: (admin.clone(),).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .try_admin_only(&admin);
+        assert!(
+            result.is_err(),
+            "the admin's auth cannot be satisfied by another signer"
+        );
     }
 }
