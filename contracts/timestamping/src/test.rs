@@ -1,15 +1,17 @@
 extern crate std;
 
 use crate::{
-    ContractError, DataKey, Timestamping, TimestampingClient, DEFAULT_MAX_AUTHORITY_TERM_SECS,
+    Authority, ContractError, DataKey, Timestamping, TimestampingClient, TimestampedRecord,
+    DEFAULT_MAX_AUTHORITY_TERM_SECS,
     DEFAULT_PRUNE_GRACE_SECS, DEFAULT_RECORD_VALIDITY_SECS, MAX_AUTHORITY_TERM_SECS,
     MAX_CLOCK_SKEW_SECS, MAX_HISTORY_ENTRIES, MAX_PRUNE_GRACE_SECS, MAX_RENEWALS_PER_RECORD,
     MIN_AUTHORITY_TERM_SECS, MIN_PRUNE_GRACE_SECS, RENEWAL_DOMAIN, TSA_DOMAIN, TTL_TARGET,
 };
 use ed25519_dalek::{Signer, SigningKey};
+use soroban_sdk::xdr::{FromXdr, ToXdr};
 use soroban_sdk::testutils::storage::Persistent as _;
 use soroban_sdk::testutils::{Address as _, Ledger};
-use soroban_sdk::{symbol_short, Address, BytesN, Env};
+use soroban_sdk::{contracttype, symbol_short, Address, BytesN, Env};
 
 const NOW: u64 = 1_800_000_000;
 const TEN_YEARS: u64 = 10 * 365 * 24 * 60 * 60;
@@ -1164,4 +1166,69 @@ fn renewal_from_another_trusted_authority_is_rejected() {
     let own_sig = sign(&c.tsa, &c.env, RENEWAL_DOMAIN, 30, &hash, NOW);
     client.renew_timestamp(&30, &NOW, &c.tsa_pub, &own_sig);
     assert!(client.verify_timestamp_signature(&30));
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct LegacyAuthority {
+    pub key: BytesN<32>,
+    pub added_at: u64,
+    pub valid_until: u64,
+    pub revoked_at: Option<u64>,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct LegacyTimestampedRecord {
+    pub record_id: u64,
+    pub record_hash: BytesN<32>,
+    pub created_at: u64,
+    pub authority: BytesN<32>,
+    pub creation_signature: BytesN<64>,
+    pub last_timestamp: u64,
+    pub renewal_count: u32,
+    pub renewal_signature: Option<BytesN<64>>,
+    pub expires_at: u64,
+}
+
+#[test]
+fn timestamping_storage_layout_compatibility() {
+    let env = Env::default();
+
+    let legacy_authority = LegacyAuthority {
+        key: BytesN::from_array(&env, &[0x11; 32]),
+        added_at: 0x0102030405060708,
+        valid_until: 0x1112131415161718,
+        revoked_at: Some(0x2122232425262728),
+    };
+    let authority = Authority::from_xdr(&env, &legacy_authority.to_xdr(&env))
+        .expect("legacy Authority layout must remain decodable");
+    assert_eq!(authority.key, legacy_authority.key);
+    assert_eq!(authority.added_at, legacy_authority.added_at);
+    assert_eq!(authority.valid_until, legacy_authority.valid_until);
+    assert_eq!(authority.revoked_at, legacy_authority.revoked_at);
+
+    let legacy_record = LegacyTimestampedRecord {
+        record_id: 0x0102030405060708,
+        record_hash: BytesN::from_array(&env, &[0x22; 32]),
+        created_at: 0x1112131415161718,
+        authority: BytesN::from_array(&env, &[0x33; 32]),
+        creation_signature: BytesN::from_array(&env, &[0x44; 64]),
+        last_timestamp: 0x2122232425262728,
+        renewal_count: 0x31323334,
+        renewal_signature: Some(BytesN::from_array(&env, &[0x55; 64])),
+        expires_at: 0x4142434445464748,
+    };
+    let record =
+        TimestampedRecord::from_xdr(&env, &legacy_record.to_xdr(&env))
+            .expect("legacy TimestampedRecord layout must remain decodable");
+    assert_eq!(record.record_id, legacy_record.record_id);
+    assert_eq!(record.record_hash, legacy_record.record_hash);
+    assert_eq!(record.created_at, legacy_record.created_at);
+    assert_eq!(record.authority, legacy_record.authority);
+    assert_eq!(record.creation_signature, legacy_record.creation_signature);
+    assert_eq!(record.last_timestamp, legacy_record.last_timestamp);
+    assert_eq!(record.renewal_count, legacy_record.renewal_count);
+    assert_eq!(record.renewal_signature, legacy_record.renewal_signature);
+    assert_eq!(record.expires_at, legacy_record.expires_at);
 }
