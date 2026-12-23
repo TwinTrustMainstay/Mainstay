@@ -1,19 +1,31 @@
 # Soroban Storage & TTL Strategy
 
-> **Last updated:** 2026-09-27 · **Doc version:** 0.1.0
+> **Last updated:** 2026-12-22 · **Doc version:** 0.1.0
 
 Soroban persistent storage entries expire if their Time-To-Live (TTL) is not extended. To prevent silent data loss, Mainstay contracts follow a standardized TTL management approach.
 
 ## Storage Types
 
-- **Instance Storage**: Used for shared contract configuration (admin address, trusted issuers, registry bindings, etc.). Instance storage TTL is **not** automatically extended on every call — it must be explicitly extended on every write to prevent the admin address and other critical config from expiring.
-- **Persistent Storage**: Used for all asset-specific data, maintenance records, and scores. **Requires explicit extension** to ensure longevity.
+- **Instance Storage**: Used for shared contract configuration (admin address, trusted issuers, registry bindings, etc.). Instance storage TTL is **not** automatically extended on every call — it must be explicitly extended on every write to prevent the admin address and other critical config from expiring. Use the shared [`extend_instance_ttl`](#extension-logic) helper after every write to instance storage.
+- **Persistent Storage**: Used for all asset-specific data, maintenance records, and scores. **Requires explicit extension** to ensure longevity. Use the shared [`extend_persistent_ttl`](#extension-logic) helper after every write to a persistent key.
+
+### Choosing Between Instance and Persistent Storage
+
+| Use **instance** storage when… | Use **persistent** storage when… |
+| ------------------------------ | -------------------------------- |
+| The data is small, contract-wide configuration read on most calls (admin, pause flag, registry bindings, global config). | The data is keyed by an id, address, or hash (assets, engineers, loans, incidents, auctions). |
+| The set of keys is fixed and known at compile time. | The number of entries can grow over time. |
+| Every caller expects the same value, and key-level isolation is unnecessary. | Entries should expire or be extended independently of one another. |
+| The value is critical to every invocation, so it should share the contract's instance TTL. | The value belongs to one record and should not keep unrelated records alive. |
+
+Instance storage has a single TTL shared by all its keys, so `extend_instance_ttl(env)` needs no key. Persistent storage gives each key its own TTL, so `extend_persistent_ttl(env, key)` must be called for each key written. Never store per-record data in instance storage: it forces all records to share one lifetime and bloats the instance footprint. Conversely, do not split fixed contract-wide configuration across persistent keys just to avoid calling `extend_instance_ttl`.
 
 ## TTL Parameters
 
-Mainstay uses a standardized 30-day extension policy:
-- **Threshold**: 518,400 ledgers (~30 days at 5s/ledger)
-- **Target**: 518,400 ledgers (~30 days)
+Mainstay uses a standardized extension policy defined in `contracts/shared/src/lib.rs`:
+- **Threshold**: `TTL_THRESHOLD` = 259,200 ledgers (~15 days at 5s/ledger) — minimum remaining TTL before extension triggers
+- **Target**: `TTL_TARGET` = 518,400 ledgers (~30 days at 5s/ledger) — TTL after extension
+- **Instance default**: `DEFAULT_TTL_LEDGERS` = 518,400 ledgers (~30 days) — retained for legacy explicit instance calls; new code uses `extend_instance_ttl`
 
 ## Summary: All Persistent Keys & TTL Approach
 
@@ -228,11 +240,25 @@ The audit identified the following gaps that require separate issues:
 
 ## Extension Logic
 
+Shared helpers in `contracts/shared/src/lib.rs` standardize TTL extension for both storage types:
+
+```rust
+use shared::{extend_instance_ttl, extend_persistent_ttl};
+
+// After writing a persistent key:
+extend_persistent_ttl(&env, &key);
+
+// After writing or removing instance-storage configuration:
+extend_instance_ttl(&env);
+```
+
+Both helpers use the standardized `TTL_THRESHOLD` (259,200 ledgers ≈ 15 days) and `TTL_TARGET` (518,400 ledgers ≈ 30 days) constants.
+
 ### Instance Storage
 
 Instance storage holds the admin address and other critical configuration. If it expires, all admin-gated operations (`pause`, `unpause`, `propose_admin`, `accept_admin`, `upgrade`, `add_trusted_issuer`, `remove_trusted_issuer`) will panic with `NotInitialized`.
 
-To prevent this, **every admin-mutating function** calls `env.storage().instance().extend_ttl(518400, 518400)` after its writes. This ensures the instance TTL is refreshed on every admin interaction, keeping it alive as long as the contract is actively administered.
+To prevent this, **every function that writes to instance storage** (including admin-mutating functions) calls `extend_instance_ttl(&env)` after its writes. This ensures the instance TTL is refreshed on every interaction, keeping it alive as long as the contract is actively used.
 
 Functions that extend instance TTL in **AssetRegistry**:
 - `initialize_admin`
@@ -253,6 +279,8 @@ Functions that extend instance TTL in **EngineerRegistry**:
 - `add_trusted_issuer`
 - `remove_trusted_issuer`
 
+> Contracts with a non-standard extension window (for example, a swap whose entry must live until its expiry) may still call `env.storage().instance().extend_ttl` directly with an explicit target. Standard admin and configuration writes should use `extend_instance_ttl`.
+
 ### Persistent Storage — Pause Flag (Lending Contract)
 
 The Lending Contract stores all data in persistent storage (no instance storage). The `PAUSED` key is extended on every `pause` and `unpause` call:
@@ -269,7 +297,7 @@ Without this extension, a contract paused during an incident could silently unpa
 
 ### Persistent Storage
 
-All `persistent` entries are extended upon every `set` operation using `extend_ttl(518400, 518400)`.
+All `persistent` entries are extended upon every `set` operation using `shared::extend_persistent_ttl(&env, &key)`, which applies `TTL_THRESHOLD` / `TTL_TARGET`.
 
 **Exception**: `L_COUNT` and `L_MAP` in the Lending contract are currently missing TTL extension calls (see follow-up issue A and B above).
 
@@ -292,4 +320,4 @@ Instance storage is **not** automatically extended on every contract invocation.
 - Trusted issuer lookups return empty, blocking engineer registration
 - The contract becomes unrecoverable without re-deploying
 
-The fix is to call `env.storage().instance().extend_ttl(518400, 518400)` in every function that writes to instance storage, ensuring the TTL is refreshed on every admin interaction.
+The fix is to call `shared::extend_instance_ttl(&env)` in every function that writes to instance storage, ensuring the TTL is refreshed on every configuration change.

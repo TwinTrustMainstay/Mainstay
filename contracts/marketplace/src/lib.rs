@@ -18,7 +18,7 @@
 mod auction;
 mod pricing;
 
-use shared::require_admin;
+use shared::{extend_instance_ttl, require_admin};
 use soroban_sdk::{
     contract, contractclient, contracterror, contractimpl, contracttype, panic_with_error,
     symbol_short, token, Address, BytesN, Env, String, Symbol, Vec,
@@ -411,9 +411,7 @@ impl Marketplace {
             .set(&DataKey::Registry, &engineer_registry);
         env.storage().instance().set(&DataKey::Pricing, &pricing);
         env.storage().instance().set(&DataKey::NextAuctionId, &1u64);
-        env.storage()
-            .instance()
-            .extend_ttl(shared::TTL_THRESHOLD, shared::TTL_TARGET);
+        extend_instance_ttl(&env);
     }
 
     /// Admin-only: set the bond a bidder must post to open a dispute.

@@ -1,7 +1,9 @@
 #![no_std]
 use shared::error::SharedContractError;
 use shared::validation::{require_non_empty_vec, require_string_length};
-use shared::{extend_persistent_ttl, require_admin, DEFAULT_TTL_LEDGERS, TTL_THRESHOLD, TTL_TARGET};
+use shared::{
+    extend_instance_ttl, extend_persistent_ttl, require_admin, TTL_THRESHOLD, TTL_TARGET,
+};
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, log, panic_with_error, symbol_short,
@@ -1074,9 +1076,7 @@ impl AssetRegistry {
     /// Store the deployer address at deploy time.
     pub fn __constructor(env: Env, deployer: Address) {
         env.storage().instance().set(&DEPLOYER_KEY, &deployer);
-        env.storage()
-            .instance()
-            .extend_ttl(TTL_THRESHOLD, TTL_TARGET);
+        extend_instance_ttl(&env);
     }
 
     /// Propose a timelocked deregistration for an asset.
@@ -2028,9 +2028,7 @@ impl AssetRegistry {
             panic_with_error!(&env, ContractError::AdminAlreadyInitialized);
         }
         env.storage().instance().set(&ADMIN_KEY, &admin);
-        env.storage()
-            .instance()
-            .extend_ttl(TTL_THRESHOLD, TTL_TARGET);
+        extend_instance_ttl(&env);
         env.events().publish(
             (symbol_short!("ADM_AUD"), symbol_short!("INIT_ADM")),
             (admin, env.ledger().timestamp()),
@@ -2190,7 +2188,7 @@ impl AssetRegistry {
         }
         let old_lifecycle: Option<Address> = env.storage().instance().get(&LIFECYCLE_KEY);
         env.storage().instance().set(&LIFECYCLE_KEY, &lifecycle_addr);
-        env.storage().instance().extend_ttl(518400, 518400);
+        extend_instance_ttl(&env);
         env.events().publish(
             (LIFECYCLE_SET_TOPIC,),
             (old_lifecycle, lifecycle_addr),
@@ -2233,7 +2231,7 @@ impl AssetRegistry {
             legacy_sunset_at,
         };
         env.storage().instance().set(&QUANTUM_CONFIG_KEY, &config);
-        env.storage().instance().extend_ttl(518400, 518400);
+        extend_instance_ttl(&env);
         env.events().publish(
             (QUANTUM_CONFIG_TOPIC,),
             (old_config, config),
@@ -2297,7 +2295,7 @@ impl AssetRegistry {
             panic_with_error!(&env, ContractError::PendingAdminAlreadyExists);
         }
         env.storage().instance().set(&PENDING_ADMIN_KEY, &new_admin);
-        env.storage().instance().extend_ttl(DEFAULT_TTL_LEDGERS, DEFAULT_TTL_LEDGERS);
+        extend_instance_ttl(&env);
         env.events().publish(
             (symbol_short!("PROP_ADM"),),
             (admin.clone(), new_admin.clone()),
@@ -2329,7 +2327,7 @@ impl AssetRegistry {
         }
         env.storage().instance().set(&ADMIN_KEY, &pending_admin);
         env.storage().instance().remove(&PENDING_ADMIN_KEY);
-        env.storage().instance().extend_ttl(DEFAULT_TTL_LEDGERS, DEFAULT_TTL_LEDGERS);
+        extend_instance_ttl(&env);
         env.events().publish(
             (symbol_short!("ADM_AUD"), symbol_short!("ADMIN_SET")),
             (pending_admin.clone(), env.ledger().timestamp()),
@@ -2357,7 +2355,7 @@ impl AssetRegistry {
             panic_with_error!(&env, ContractError::ProposalNotFound);
         }
         env.storage().instance().remove(&PENDING_ADMIN_KEY);
-        env.storage().instance().extend_ttl(DEFAULT_TTL_LEDGERS, DEFAULT_TTL_LEDGERS);
+        extend_instance_ttl(&env);
         env.events().publish(
             (symbol_short!("ADM_AUD"), symbol_short!("ADM_CNCL")),
             (admin.clone(), env.ledger().timestamp()),
@@ -3288,7 +3286,7 @@ impl AssetRegistry {
             panic_with_error!(&env, ContractError::UnauthorizedAdmin);
         }
 
-        env.storage().instance().extend_ttl(DEFAULT_TTL_LEDGERS, DEFAULT_TTL_LEDGERS);
+        extend_instance_ttl(&env);
 
         let tl_key = global_timelock_key(symbol_short!("UPGRADE"));
         env.storage().persistent().set(
@@ -3349,7 +3347,7 @@ impl AssetRegistry {
             .persistent()
             .remove(&symbol_short!("PEND_UPG"));
 
-        env.storage().instance().extend_ttl(DEFAULT_TTL_LEDGERS, DEFAULT_TTL_LEDGERS);
+        extend_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("UPGRADE"), admin.clone()),
@@ -3578,7 +3576,7 @@ impl AssetRegistry {
         }
         let old_lending: Option<Address> = env.storage().instance().get(&LENDING_CONTRACT_KEY);
         env.storage().instance().set(&LENDING_CONTRACT_KEY, &lending_addr);
-        env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_TARGET);
+        extend_instance_ttl(&env);
         env.events().publish(
             (LENDING_SET_TOPIC,),
             (old_lending, lending_addr),

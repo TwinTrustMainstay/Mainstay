@@ -26,7 +26,7 @@
 #![no_std]
 
 use shared::error::SharedContractError;
-use shared::{extend_persistent_ttl, TTL_TARGET, TTL_THRESHOLD};
+use shared::{extend_instance_ttl, extend_persistent_ttl};
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, Address, BytesN, Env, Symbol, Vec,
 };
@@ -191,12 +191,6 @@ enum DataKey {
     AssetCount,
     /// Set by `pause`, cleared by `unpause`.
     Paused,
-}
-
-fn bump_instance(env: &Env) {
-    env.storage()
-        .instance()
-        .extend_ttl(TTL_THRESHOLD, TTL_TARGET);
 }
 
 fn latest_seq(env: &Env) -> u64 {
@@ -452,7 +446,7 @@ impl MobileApi {
                 window_secs: DEFAULT_RATE_LIMIT_WINDOW_SECS,
             },
         );
-        bump_instance(&env);
+        extend_instance_ttl(&env);
         Ok(())
     }
 
@@ -607,7 +601,7 @@ impl MobileApi {
     pub fn pause(env: Env, admin: Address) -> Result<(), ContractError> {
         require_admin(&env, &admin)?;
         env.storage().instance().set(&DataKey::Paused, &true);
-        bump_instance(&env);
+        extend_instance_ttl(&env);
         env.events()
             .publish((soroban_sdk::symbol_short!("PAUSED"),), admin);
         Ok(())
@@ -617,7 +611,7 @@ impl MobileApi {
     pub fn unpause(env: Env, admin: Address) -> Result<(), ContractError> {
         require_admin(&env, &admin)?;
         env.storage().instance().set(&DataKey::Paused, &false);
-        bump_instance(&env);
+        extend_instance_ttl(&env);
         env.events()
             .publish((soroban_sdk::symbol_short!("UNPAUSED"),), admin);
         Ok(())
@@ -683,7 +677,7 @@ impl MobileApi {
 
         env.events()
             .publish((soroban_sdk::symbol_short!("CHANGE"), asset_id), seq);
-        bump_instance(&env);
+        extend_instance_ttl(&env);
         Ok(seq)
     }
 

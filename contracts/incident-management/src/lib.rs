@@ -13,7 +13,7 @@ mod property;
 #[cfg(test)]
 mod test;
 
-use shared::{extend_persistent_ttl, require_admin, TTL_TARGET, TTL_THRESHOLD};
+use shared::{extend_instance_ttl, extend_persistent_ttl, require_admin};
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short,
     xdr::ToXdr, Address, BytesN, Env, String, Vec,
@@ -135,14 +135,6 @@ fn load_incident(env: &Env, id: u64) -> Incident {
         .persistent()
         .get(&DataKey::Incident(id))
         .unwrap_or_else(|| panic_with_error!(env, ContractError::IncidentNotFound))
-}
-
-/// Instance storage holds the id counter and the admin. It shares one TTL, so every write
-/// refreshes it. Otherwise the counter could expire while incident records still exist.
-fn extend_instance_ttl(env: &Env) {
-    env.storage()
-        .instance()
-        .extend_ttl(TTL_THRESHOLD, TTL_TARGET);
 }
 
 /// Stores a newly opened incident. Refuses to overwrite an id that already has a record.
