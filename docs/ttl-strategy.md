@@ -61,6 +61,57 @@ The table below summarises every persistent (non-instance) storage key across al
 
 ---
 
+## Storage Key Naming Convention
+
+Every contract addresses storage through one of two key forms. Collisions
+between keys used to surface only when they happened (see the earlier
+duplicate-discriminant issues), so the rule below is enforced in CI by
+`scripts/check_storage_keys.py`.
+
+### How keys are encoded
+
+- A `#[contracttype]` enum variant is stored as `[Symbol("VariantName"), ..fields]`.
+  **The enum's own name is not part of the encoding**, so `DataKey::Admin` and
+  `ConfigKey::Admin` in the same contract address the same storage slot.
+- A `Symbol` constant (`symbol_short!("ADMIN")`), used alone or as the first
+  element of a tuple such as `(symbol_short!("ASSET"), id)`, is stored by its
+  literal. Two constants with different Rust names but the same literal are one
+  slot under two names.
+
+### Rules
+
+1. **Prefer one `DataKey` enum per contract** for new keys. If a contract needs
+   more than one key enum, its name must end in `Key`, and a variant name may
+   appear in only **one** key enum per contract.
+2. **Variant names are `PascalCase`**, describe the stored value (not the
+   operation that writes it), and are at most 32 characters (the Soroban
+   `Symbol` limit). Per-entry keys carry their identifiers as fields:
+   `Balance(Address)`, `Proposal(u64)`, `Allowance(Address, Address)`.
+3. **Symbol key constants are named `<NAME>_KEY`** and their literal is
+   `SCREAMING_SNAKE_CASE` (`[A-Za-z0-9_]`, at most 9 characters for
+   `symbol_short!`). Each literal is used by **one** `*_KEY` constant per
+   contract; never inline a literal that already has a constant.
+4. **Renaming a key is a storage migration.** The old slot is not read under
+   the new name, so a rename must ship with a migration (or keep the old
+   name) and an entry in the contract's storage table above.
+5. **Document every new key** in the contract's table in this file with its
+   storage type and TTL approach.
+
+### CI enforcement
+
+`python3 scripts/check_storage_keys.py` runs in the `ci.yml` lint job and
+fails when, within a single contract crate (test files excluded):
+
+- a variant name appears in more than one `*Key` enum,
+- two `*_KEY` constants share a literal,
+- a key variant is not `PascalCase` or exceeds 32 characters, or a `*_KEY`
+  literal contains characters outside `[A-Za-z0-9_]`.
+
+Run it locally before opening a PR; its tests live in
+`scripts/tests/test_check_storage_keys.py`.
+
+---
+
 ## Contract Storage Keys
 
 ### 1. Asset Registry
