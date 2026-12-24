@@ -173,6 +173,8 @@ stellar keys generate deployer --network testnet
 - [Marketplace Auctions Design](docs/marketplace-auctions.md)
 - [Collateral Scoring Model](docs/collateral-scoring.md)
 - [Threat Model & Security](docs/threat-model.md)
+- [Governance Reference](docs/governance.md)
+- [Governance Operator Runbook](docs/runbooks/governance.md)
 - [Data Model](docs/data-model.md)
 - [API Reference (OpenAPI, Swagger UI, curl)](docs/api/README.md)
 - [Performance Tuning Guide](docs/performance-tuning-guide.md)
