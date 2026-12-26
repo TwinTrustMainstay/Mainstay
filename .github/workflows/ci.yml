@@ -228,6 +228,11 @@ jobs:
       - name: Validate all ContractError discriminants are unique per contract
         run: bash scripts/check_error_discriminants.sh
 
+      - name: Validate storage key names are unique per contract
+        run: |
+          python3 scripts/check_storage_keys.py
+          python3 -m unittest scripts/tests/test_check_storage_keys.py
+
       - name: Check generated API docs are up to date
         run: python3 scripts/generate_api_docs.py --check
 
