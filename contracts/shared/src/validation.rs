@@ -1,4 +1,4 @@
-use soroban_sdk::{Env, String as SorobanString};
+use soroban_sdk::String as SorobanString;
 
 pub const DEFAULT_MAX_STRING_LEN: u32 = 256;
 
@@ -44,8 +44,6 @@ pub fn require_within_bounds(value: u64, min: u64, max: u64, field: &str) {
         panic!("validation: {} must be within bounds", field);
     }
 }
-
-pub fn require_env(_env: &Env) {}
 
 #[cfg(test)]
 mod tests {
