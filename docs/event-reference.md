@@ -1,6 +1,6 @@
 # Complete Event Reference Guide
 
-> **Last updated:** 2026-08-28 · **Doc version:** 0.1.0
+> **Last updated:** 2026-12-23 · **Doc version:** 0.1.0
 
 This reference guide provides a comprehensive overview of all smart contract events emitted by the Mainstay protocol on the Stellar network (Soroban). It serves as an authoritative guide for off-chain indexers, analytics engines, subgraphs, and lender integration services.
 
@@ -17,10 +17,12 @@ This reference guide provides a comprehensive overview of all smart contract eve
 7. [Insurance Pool Contract Events](#insurance-pool-contract-events)
 8. [EngineerBond Contract Events](#engineerbond-contract-events)
 9. [Governance Contract Events](#governance-contract-events)
-10. [Parsing Event Data](#parsing-event-data)
+10. [Timestamping Contract Events](#timestamping-contract-events)
+11. [Emitted Topic Inventory](#emitted-topic-inventory)
+12. [Parsing Event Data](#parsing-event-data)
    - [TypeScript Parsing Example](#typescript-parsing-example)
    - [Rust Event Parsing Example](#rust-event-parsing-example)
-11. [Subscription & Indexing Strategies](#subscription--indexing-strategies)
+13. [Subscription & Indexing Strategies](#subscription--indexing-strategies)
 
 ---
 
@@ -411,13 +413,13 @@ Every write to the governance configuration or the parameter store emits an even
 ### 1. `GOV_MINT` — Voting Shares Minted
 
 - **Topics**: `(Symbol("GOV_MINT"), holder: Address)`
-- **Data**: `(admin: Address, amount: u64)`
+- **Data**: `(admin: Address, amount: u64, new_total: u64)`; `new_total` is the updated total share supply.
 - **Emission Conditions**: Emitted by `mint_shares` after the holder's balance and total supply are updated.
 - **Use Cases**: Track the share register and total supply.
 
 ### 2. `GOV_XFER` — Voting Shares Transferred
 
-- **Topics**: `(Symbol("GOV_XFER"))`
+- **Topics**: `(Symbol("GOV_XFER"),)`
 - **Data**: `(from: Address, to: Address, amount: u64)`
 - **Emission Conditions**: Emitted by `transfer_shares` after both balances are updated.
 - **Use Cases**: Reconstruct each holder's share balance and its history.
@@ -439,14 +441,14 @@ Every write to the governance configuration or the parameter store emits an even
 ### 5. `GOV_FIN` — Proposal Finalized
 
 - **Topics**: `(Symbol("GOV_FIN"), proposal_id: u64)`
-- **Data**: `(status: ProposalStatus)`, one of `Passed`, `Rejected`, or `NoQuorum`.
-- **Emission Conditions**: Emitted by `finalize_proposal` once the voting period has ended.
+- **Data**: `(status: ProposalStatus,)`, one of `Passed`, `Rejected`, or `NoQuorum`.
+- **Emission Conditions**: Emitted by `finalize_proposal` once the voting period has ended, or by `create_proposal` while finalizing an older expired voting period to free a proposal slot.
 - **Use Cases**: Track outcomes and decide which proposals are ready to execute.
 
 ### 6. `GOV_EXEC` — Proposal Executed
 
 - **Topics**: `(Symbol("GOV_EXEC"), proposal_id: u64)`
-- **Data**: `(executed_at: u64)`, the ledger timestamp of execution.
+- **Data**: `(executed_at: u64,)`, the ledger timestamp of execution.
 - **Emission Conditions**: Emitted by `execute_proposal` after the proposal's action is applied. `GOV_CFG`, `GOV_PARM`, or `GOV_FUND` (with the proposal id as topic) is emitted just before it, depending on the kind.
 - **Use Cases**: Mark proposals as executed. Join with the change events below for the full picture.
 
@@ -454,14 +456,14 @@ Every write to the governance configuration or the parameter store emits an even
 
 Two events share this symbol. Their topics differ:
 
-- **Treasury credit**: `(Symbol("GOV_FUND"))`, data `(admin: Address, amount: u64)`. Emitted by `fund_treasury`.
+- **Treasury credit**: `(Symbol("GOV_FUND"),)`, data `(admin: Address, amount: u64)`. Emitted by `fund_treasury`.
 - **Funding grant**: `(Symbol("GOV_FUND"), proposal_id: u64)`, data `(recipient: Address, amount: u64)`. Emitted by `execute_proposal` for a `Funding` proposal.
 
 - **Use Cases**: Track treasury inflows and grants paid out. The treasury token has already moved when this event is emitted (issue #2117): `fund_treasury` transfers it from the admin into the contract, and a funding grant transfers it from the contract to the recipient.
 
 ### 8. `GOV_CFG` — Governance Configuration Changed
 
-- **Topics**: `(Symbol("GOV_CFG"))`
+- **Topics**: `(Symbol("GOV_CFG"),)`
 - **Data**: `(proposal_id: Option<u64>, before: Option<GovernanceConfig>, after: GovernanceConfig)`
 - **Emission Conditions**: Emitted by `initialize`, which sets `proposal_id` and `before` to `None`. Also emitted by `execute_proposal` for a `Config` proposal, with `proposal_id` set and `before` holding the configuration that was replaced.
 - **Use Cases**: Reconstruct the governance settings in force at any point in time.
@@ -479,6 +481,102 @@ Two events share this symbol. Their topics differ:
 - **Data**: `(signers: Vec<Address>, reason: String)`. `signers` are the guardians who authorized the cancellation, and `reason` is the required, non-empty explanation.
 - **Emission Conditions**: Emitted by `cancel_passed_proposal` after the proposal's status is set to `Cancelled`. Only proposals in the `Passed` state can be cancelled, so a cancelled proposal is never executed.
 - **Use Cases**: Alert on emergency cancellations, and record the reason and the guardians who approved it.
+
+---
+
+### Governance payload types
+
+Source: [`contracts/governance/src/lib.rs`](../contracts/governance/src/lib.rs).
+`GovernanceConfig` is a Soroban `#[contracttype]` struct with these fields:
+
+| Field | Type |
+| --- | --- |
+| `voting_period_secs` | `u64` |
+| `quorum_bps` | `u32` |
+| `approval_threshold_bps` | `u32` |
+| `min_proposal_shares` | `u64` |
+| `execution_delay_secs` | `u64` |
+| `execution_window_secs` | `u64` |
+
+`ProposalStatus` is the contract's integer enum: `Active = 0`, `Passed = 1`,
+`Rejected = 2`, `NoQuorum = 3`, `Executed = 4`, `Cancelled = 5`. `GOV_FIN` emits
+only the finalization outcomes `Passed`, `Rejected`, or `NoQuorum`, wrapped in a
+one-element tuple. `GOV_EXEC` likewise wraps its timestamp in a one-element tuple.
+Amounts and voting shares are `u64`; timestamps and durations are seconds.
+
+---
+
+## Timestamping Contract Events
+
+Source: [`contracts/timestamping/src/lib.rs`](../contracts/timestamping/src/lib.rs).
+These seven topics belong to the standalone timestamping contract; the lifecycle
+contract has a separate timestamp integration and its own topics.
+
+| Event | Complete topic tuple | Data type | Emission condition |
+| --- | --- | --- | --- |
+| `TSA_ADD` | `(Symbol("TSA_ADD"),)` | `key: BytesN<32>` | `add_authority` registers a new authority |
+| `TSA_REN` | `(Symbol("TSA_REN"),)` | `key: BytesN<32>` | `renew_authority` extends an active authority |
+| `TSA_REV` | `(Symbol("TSA_REV"),)` | `key: BytesN<32>` | `revoke_authority` records revocation |
+| `TSA_RST` | `(Symbol("TSA_RST"),)` | `key: BytesN<32>` | `reinstate_authority` restores a revoked authority |
+| `TS_NEW` | `(Symbol("TS_NEW"), record_id: u64)` | `timestamp: u64` | `submit_timestamp` stores the accepted creation time |
+| `TS_REN` | `(Symbol("TS_REN"), record_id: u64)` | `timestamp: u64` | `renew_timestamp` stores a later accepted attestation |
+| `TS_PRUNE` | `(Symbol("TS_PRUNE"), record_id: u64)` | `expires_at: u64` | `prune_record` removes an expired record after its grace period |
+
+Data in this table is a **scalar**, not a one-element tuple. Authority event data
+contains the public key, not the `AuthorityEvent` history struct. Query authority
+history for `action`, `at`, and `valid_until`. Record event timestamps are Unix
+seconds; `TS_NEW`/`TS_REN` carry the attested time, while `TS_PRUNE` carries the
+stored expiry rather than the pruning ledger time. These events do not include
+the record hash or signature. Initialization and configuration setters do not
+emit additional timestamping events at this revision.
+
+---
+
+## Emitted Topic Inventory
+
+This contract-scoped inventory lists literal first-topic symbols found in production
+publish calls. It also covers contracts not yet described by the detailed sections
+above; it is a topic index, not a claim that every payload schema has been audited.
+The timestamping and governance schemas above are checked against their current source.
+
+Run `python3 scripts/check_event_reference.py` from the repository root, or invoke
+the script by its path and supply `--root <checkout>`. CI runs this check and its regression tests. A new or renamed
+topic must be added under its emitting contract below and its payload documented
+in the relevant section. Mentioning a symbol under a different contract does not count.
+
+The dependency-free checker reads `contracts/*/src/**/*.rs`, skips test files and
+`#[cfg(test)]` items, and handles literal symbols, Symbol constants, and simple
+literal `if/else` topic selections. Unrecognized publish expressions fail the
+check instead of being silently omitted. This is a source inventory, not a Rust
+parser or a payload-type checker: compiler checks and payload review remain required.
+Macro-generated emissions and future event APIs require extending the checker.
+
+Baseline limitation (source revision `a6a7e73`): lifecycle contains seven undefined
+topic identifiers: `EVENT_WEIGHT_SET`, `EVENT_RETIREMENT_INIT`,
+`EVENT_RETIREMENT_CONF`, `EVENT_RETIREMENT_CANC`, `EVENT_COORD_TASK_CREATE`,
+`EVENT_COORD_TASK_DONE`, and `EVENT_SEASONAL_ADJ`. Their wire values cannot be
+derived; the checker has exact file-scoped exceptions, not guessed event names.
+Once a constant is defined, its resolved symbol is checked normally. Other
+unresolved identifiers fail. Lifecycle also has unbalanced source/test blocks;
+an unclosed test-only item is excluded through end-of-file. This check cannot
+establish that those contracts compile, and does not repair these baseline defects.
+
+| Contract directory | Emitted first-topic symbols |
+| --- | --- |
+| `asset-nft` | `nft_expd`, `nft_list`, `nft_mint`, `nft_pause`, `nft_royl`, `nft_sale`, `nft_sync`, `nft_trunc`, `nft_unlst`, `nft_unpse`, `nft_xfer` |
+| `asset-registry` | `ACT_PROP`, `ADD_TYPE`, `ADMIN_SET`, `ADM_AUD`, `ADM_CNCL`, `BATCH_REG`, `BUNDL_REG`, `COND_SET`, `DECOMM`, `DEPR`, `DEPR_EXEC`, `DEPR_WARN`, `DEREG`, `IDX_MISS`, `LEND_SET`, `LIFE_SET`, `LOCK`, `MAINT_END`, `MNT_START`, `OWN_DONE`, `OWN_EXP`, `OWN_INIT`, `PAUSED`, `POOL_CRT`, `POOL_REL`, `PROP_ADM`, `PROP_DRG`, `PROP_UPG`, `QNTM_SET`, `REG_AST`, `RESTORE`, `RM_TYPE`, `TAG_ASSET`, `TRANSFER`, `UNLOCK`, `UNPAUSED`, `UPD_META`, `UPGRADE`, `VOTE`, `XFER_EXEC`, `reg_asset` |
+| `bridge` | `BR_ALERT`, `BR_CH_ADD`, `BR_CH_ENB`, `BR_CH_UPD`, `BR_OUT`, `BR_PAUSE`, `BR_REL`, `BR_RELAYS`, `BR_RESUME`, `BR_SWP_C`, `BR_SWP_N`, `BR_SWP_R` |
+| `engineer-bond` | `bond_disp`, `bond_pau`, `bond_post`, `bond_slsh`, `bond_trnc`, `bond_unp`, `bond_wdrw`, `disp_opn`, `disp_tmo`, `min_set`, `perf_cnt` |
+| `engineer-registry` | `ADD_SPEC`, `ADMIN_SET`, `ADM_AUD`, `ADM_CNCL`, `AVAIL_SET`, `CE_REG`, `CE_RQSET`, `CNCL_CALL`, `COI_OVR`, `GRACE_P`, `ISS_ADD`, `ISS_RM`, `MNT_DONE`, `MNT_HOURS`, `MNT_START`, `ON_CALL`, `PAUSED`, `PROP_ADM`, `PROP_RVK`, `PROP_UPG`, `QUAL_BON`, `REG_ENG`, `REV_CRED`, `RM_SPEC`, `RNW_CRED`, `SUSP_ENG`, `SVC_AREA`, `UNPAUSED`, `UPGRADE` |
+| `governance` | `GOV_CFG`, `GOV_CNCL`, `GOV_EXEC`, `GOV_FIN`, `GOV_FUND`, `GOV_MINT`, `GOV_PARM`, `GOV_PROP`, `GOV_VOTE`, `GOV_XFER` |
+| `incident-management` | `inc_act`, `inc_actn`, `inc_open`, `inc_pm`, `inc_reop`, `inc_sev`, `inc_stat` |
+| `insurance-pool` | `ins_clm`, `ins_dep`, `ins_pau`, `ins_pay`, `ins_pol`, `ins_prm`, `ins_rej`, `ins_rel`, `ins_shrt`, `ins_trm`, `ins_unp`, `ins_wdr` |
+| `lending` | `INIT`, `PAUSED`, `UNPAUSED`, `asrg_set`, `ins_clm`, `ins_reg`, `lien_cr`, `lien_rl`, `life_set`, `loan_rep`, `loan_req`, `loan_sls`, `ltv_adj`, `ltv_set`, `mkt_upd`, `oracl_set`, `rest_ac`, `rest_pr`, `synd_cr`, `synd_vt`, `trsry_sl` |
+| `lifecycle` | `ADMIN_SET`, `ADM_AUD`, `ADM_CNCL`, `ANOMALY`, `ANOM_STS`, `ATTST_ON`, `AUTH_CLR`, `CB_CFG`, `CFG_UPD`, `CLR_DUP`, `CONFIG_UPD`, `COST_VER`, `CRIT_MNT`, `DECAY`, `DECOMM`, `DEG_CRV`, `DISPUTE`, `DISP_OPEN`, `DISP_RES`, `ESG_IMP`, `EVIDENCE`, `EXT_SCR`, `FORCED_SC`, `HLTH_SNP`, `INCIDENT`, `INIT`, `MAINT`, `MAINT_ALRT`, `MARK_DUP`, `MNT_ATTEST`, `MNT_COMPACT`, `MNT_CORR`, `MNT_SIG`, `PAUSED`, `PEER_GRP`, `PROP_ADM`, `PROP_AST`, `PROP_ENG`, `PROP_PAUSE`, `PROP_RVK`, `PROP_UNPAUSE`, `PROP_UPG`, `PROV_REG`, `PROV_RM`, `PRUNE`, `PRUNED`, `PURGE`, `RATE_LIM`, `RECONSTR`, `RECUR_EXEC`, `RECUR_SCH`, `REG_AST`, `REG_ENG`, `REG_STD`, `REP_UPD`, `REVOKE_AUTH`, `RST_SCR`, `RVK_ENG`, `SCR_WT`, `SET_ELIG`, `SET_NOTES`, `SET_QRUM`, `SUB_UPD`, `TASK_GRP`, `TASK_SOON`, `TSA_REG`, `TSA_REV`, `TSK_WT`, `TS_ISSUE`, `TS_RENEW`, `UNPAUSED`, `UNSUB_UPD`, `UPD_ENGH`, `UPD_MAX`, `UPD_NOTES`, `UPD_RATE`, `UPD_SNAP`, `UPGRADE`, `USR_RATE`, `WT_EXEC`, `WT_PROP`, `XFER`, `maint` |
+| `marketplace` | `AUC_BID`, `AUC_BOND`, `AUC_COMM`, `AUC_DISP`, `AUC_FIN`, `AUC_FORF`, `AUC_NEW`, `AUC_REJ`, `AUC_REV`, `AUC_RSLV`, `PRC_CFG`, `PRC_UPD` |
+| `mobile-api` | `CHANGE`, `CLI_DEREG`, `CLI_REG`, `CLI_SUSP`, `GAP`, `PAUSED`, `RATE_SET`, `SUB`, `SUB_ADD`, `SUB_DEL`, `UNPAUSED`, `UNSUB` |
+| `timestamping` | `TSA_ADD`, `TSA_REN`, `TSA_REV`, `TSA_RST`, `TS_NEW`, `TS_PRUNE`, `TS_REN` |
+| `zk-privacy` | `COLL_BEG`, `COLL_ZK`, `MAINT_ZK`, `ROSTER` |
 
 ---
 
